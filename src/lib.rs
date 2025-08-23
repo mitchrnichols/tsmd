@@ -1,0 +1,605 @@
+#![allow(unused_variables, unused_imports, dead_code)]
+use anyhow::Result;
+use color;
+use color::ColorSpaceTag;
+use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, SwashCache, fontdb};
+use log::trace;
+use ordered_float::OrderedFloat;
+use ropey::{Rope, RopeSlice};
+use std::collections::HashMap;
+use std::collections::HashSet;
+use tree_sitter::{Language, Parser, Point, Range, Tree, TreeCursor};
+use tree_sitter_md::{INLINE_LANGUAGE, LANGUAGE};
+
+pub struct DocumentState {
+    pub source: Rope,
+    pub parser: Parser,
+    pub blk_lang: Language,
+    pub inl_lang: Language,
+    pub blk_tree: Tree,
+    pub inl_trees: Vec<(Range, Tree)>,
+    pub base_metrics: Metrics,
+}
+
+type AttrStack<'a> = Vec<Attrs<'a>>;
+
+pub enum Decorator {
+    Bullet,
+    BlockQuote,
+}
+
+pub struct BlockLayout {
+    pub buffer_id: Option<usize>,
+    pub decorators: Vec<Decorator>,
+    pub parent_id: Option<usize>,
+    pub child_ids: Vec<usize>,
+}
+
+impl BlockLayout {
+    pub fn new() -> Self {
+        BlockLayout {
+            buffer_id: None,
+            decorators: Vec::new(),
+            parent_id: None,
+            child_ids: Vec::new(),
+        }
+    }
+}
+
+pub struct LayoutState {
+    pub roots: Vec<usize>,
+    pub blocks: Vec<BlockLayout>,
+    pub buffers: Vec<Buffer>,
+    pub metrics: Metrics,
+}
+
+#[derive(Debug)]
+pub struct Glyph {
+    pub id: u16,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug)]
+pub struct GlyphRun {
+    pub id: fontdb::ID,
+    pub size: f32,
+    pub color: Color,
+    pub glyphs: Vec<Glyph>,
+}
+
+impl GlyphRun {
+    pub fn from_layout_run(
+        run: &cosmic_text::LayoutRun,
+        y_offset: f32,
+        x_offset: f32,
+    ) -> Vec<Self> {
+        use cosmic_text::Color;
+
+        let mut out: Vec<Self> = Vec::new();
+        let mut curr: Option<(fontdb::ID, f32, Color, Vec<Glyph>)> = None;
+        trace!("converting layout run to glyph run, text: {}", run.text);
+        trace!("placement: {}", run.line_y);
+
+        for g in run.glyphs {
+            let color = g.color_opt.unwrap_or(Color::rgba(0, 0, 0, 255));
+            let key = (g.font_id, g.font_size, color);
+
+            match &mut curr {
+                Some((fid, size, col, glyphs)) if (*fid, *size, *col) == key => {
+                    glyphs.push(Glyph {
+                        id: g.glyph_id,
+                        x: g.x + x_offset,
+                        y: g.y + run.line_y + y_offset,
+                    });
+                }
+                Some((fid, size, col, glyphs)) => {
+                    out.push(GlyphRun {
+                        id: *fid,
+                        size: *size,
+                        color: *col,
+                        glyphs: std::mem::take(glyphs),
+                    });
+                    *fid = key.0;
+                    *size = key.1;
+                    *col = key.2;
+                    glyphs.push(Glyph {
+                        id: g.glyph_id,
+                        x: g.x + x_offset,
+                        y: g.y + run.line_y + y_offset,
+                    });
+                }
+                None => {
+                    curr = Some((
+                        key.0,
+                        key.1,
+                        key.2,
+                        vec![Glyph {
+                            id: g.glyph_id,
+                            x: g.x + x_offset,
+                            y: g.y + run.line_y + y_offset,
+                        }],
+                    ));
+                }
+            }
+        }
+
+        if let Some((fid, size, col, glyphs)) = curr {
+            out.push(GlyphRun {
+                id: fid,
+                size,
+                color: col,
+                glyphs,
+            });
+        }
+        out
+    }
+}
+
+#[derive(Debug)]
+pub enum DrawCmd {
+    GlyphRun(GlyphRun),
+    FillCircle {
+        x: f32,
+        y: f32,
+        r: f32,
+        color: Color,
+    },
+    Line {
+        x_start: f32,
+        y_start: f32,
+        x_end: f32,
+        y_end: f32,
+        width: f32,
+        color: Color,
+    },
+}
+
+impl DocumentState {
+    pub fn new(source: Rope) -> Result<Self> {
+        let mut parser = Parser::new();
+        let blk_lang = LANGUAGE.into();
+        let inl_lang = INLINE_LANGUAGE.into();
+        let len = source.len_bytes();
+        parser
+            .set_language(&blk_lang)
+            .expect("failed to configure the block parser");
+        let blk_tree = parser
+            .parse_with_options(
+                &mut |byte, _| {
+                    if byte >= len {
+                        &[]
+                    } else {
+                        let (chunk, chunk_byte_start, _, _) = source.chunk_at_byte(byte);
+                        let start = byte - chunk_byte_start;
+                        &source.chunk_at_byte(byte).0.as_bytes()[start..]
+                    }
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        parser
+            .set_language(&inl_lang)
+            .expect("failed to configure the inline parser");
+        let mut inl_trees: Vec<(Range, Tree)> = Vec::new();
+        let mut cursor = blk_tree.walk();
+        let inline_id = blk_lang.id_for_node_kind("inline", true);
+        let cell_id = blk_lang.id_for_node_kind("pipe_table_cell", true);
+        'outer: loop {
+            let node = loop {
+                let nid = cursor.node().kind_id();
+                if nid == inline_id || nid == cell_id || !cursor.goto_first_child() {
+                    while !cursor.goto_next_sibling() {
+                        if !cursor.goto_parent() {
+                            break 'outer;
+                        }
+                    }
+                }
+                let nid = cursor.node().kind_id();
+                if nid == inline_id || nid == cell_id {
+                    break cursor.node();
+                }
+            };
+            let range = node.range();
+
+            parser.set_included_ranges(&[range])?;
+            trace!(
+                "Found inline node: {}",
+                source
+                    .get_byte_slice(range.start_byte..range.end_byte)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+            );
+            let inl_tree = parser
+                .parse_with_options(
+                    &mut |byte, _| {
+                        if byte >= len {
+                            &[]
+                        } else {
+                            let (chunk, chunk_byte_start, _, _) = source.chunk_at_byte(byte);
+                            let start = byte - chunk_byte_start;
+                            &source.chunk_at_byte(byte).0.as_bytes()[start..]
+                        }
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            inl_trees.push((range, inl_tree));
+        }
+        drop(cursor);
+        Ok(Self {
+            source,
+            parser,
+            blk_lang,
+            inl_lang,
+            blk_tree,
+            inl_trees,
+            base_metrics: Metrics::new(15.0, 15.0),
+        })
+    }
+
+    // invariant: cursor points to atx_heading node
+    fn extract_atx_heading_level(&self, cursor: &mut TreeCursor) -> u32 {
+        cursor.goto_first_child();
+        let kind_str = cursor.node().kind();
+        cursor.goto_parent();
+        kind_str
+            .strip_prefix("atx_h")
+            .and_then(|s| s.chars().next())
+            .and_then(|c| c.to_digit(10))
+            .expect("failed to extract atx heading level")
+    }
+
+    fn layout_inline_node(
+        &mut self,
+        attrs: &AttrStack,
+        range: &Range,
+        font_system: &mut FontSystem,
+    ) -> Buffer {
+        trace!(
+            "laying out slice: {:?}",
+            self.source
+                .byte_slice(range.start_byte..range.end_byte)
+                .as_str()
+        );
+        let mut attr_stack = attrs.clone();
+        let inline_roots = self.inline_trees_in_range(range);
+        let mut spans: Vec<(&str, Attrs)> = Vec::new();
+        let default_attrs = attr_stack.last().unwrap().clone();
+        let mut layout_inline = |tree: &Tree| {
+            trace!("laying out inline tree");
+            let mut entering = true;
+            let mut cursor = tree.walk();
+            let mut span_start = cursor.node().range().start_byte;
+            loop {
+                let node = cursor.node();
+                trace!("visiting inline node: {:?}, entering={}", node, entering);
+                if entering {
+                    match node.kind() {
+                        "emphasis" => {
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().start_byte;
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            spans.extend(
+                                slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())),
+                            );
+                            let new_attrs = attr_stack
+                                .last()
+                                .expect("attr stack is empty!")
+                                .clone()
+                                .style(cosmic_text::Style::Italic);
+                            attr_stack.push(new_attrs);
+                            span_start = node.range().start_byte + 1; // +1 to skip emphasis delimiter
+                        }
+                        _ => {}
+                    }
+                    if !cursor.goto_first_child() {
+                        entering = false;
+                    }
+                } else {
+                    match node.kind() {
+                        "emphasis" => {
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().end_byte - 1; // -1 to skip emphasis delimiter
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            spans.extend(
+                                slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())),
+                            );
+                            let _ = attr_stack.pop();
+                            span_start = node.range().end_byte;
+                        }
+                        "inline" => {
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().end_byte;
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            spans.extend(
+                                slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())),
+                            );
+                            span_start = span_stop;
+                        }
+                        _ => {}
+                    }
+                    if cursor.goto_next_sibling() {
+                        entering = true;
+                        continue;
+                    } else if cursor.goto_parent() {
+                        entering = false;
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        };
+
+        inline_roots.iter().for_each(|tree| layout_inline(tree));
+        let mut buffer = Buffer::new(font_system, self.base_metrics);
+        buffer.set_rich_text(
+            font_system,
+            spans,
+            &default_attrs,
+            cosmic_text::Shaping::Advanced,
+            None,
+        );
+        buffer.shape_until_scroll(font_system, false);
+        buffer
+    }
+
+    fn inline_trees_in_range(&self, range: &Range) -> Vec<&Tree> {
+        self.inl_trees
+            .iter()
+            .filter(|(r, _)| range.start_byte <= r.start_byte && r.end_byte <= range.end_byte)
+            .map(|(_, t)| t)
+            .collect()
+    }
+
+    fn inline_tree_indices_in_range(&self, range: &Range) -> Vec<usize> {
+        self.inl_trees
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (r, _))| {
+                if range.start_byte <= r.start_byte && range.end_byte >= r.end_byte {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn layout(&mut self, font_system: &mut FontSystem) -> LayoutState {
+        let mut attr_stack = AttrStack::new();
+        let mut blocks = Vec::new();
+        let mut curr_blk_id: Option<usize> = None;
+        attr_stack.push(Attrs::new().metrics(self.base_metrics));
+        let mut inline_tree_ranges: Vec<(AttrStack, Range)> = Vec::new();
+        let mut cursor = self.blk_tree.walk();
+        let mut entering = true;
+        let mut roots = Vec::new();
+        loop {
+            let node = cursor.node();
+            trace!("visiting block node: {:?}, entering={}", node, entering);
+            if entering {
+                match node.kind() {
+                    "atx_heading" => {
+                        let level = self.extract_atx_heading_level(&mut cursor);
+                        let size = match level {
+                            1 => 32.0,
+                            2 => 28.0,
+                            3 => 24.0,
+                            4 => 20.0,
+                            _ => 16.0,
+                        };
+                        let metrics = Metrics::new(size, size);
+                        let attrs = Attrs::new()
+                            .metrics(metrics)
+                            .weight(cosmic_text::Weight::SEMIBOLD);
+                        attr_stack.push(attrs);
+                        blocks.push(BlockLayout {
+                            decorators: Vec::new(),
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+                    }
+                    "block_quote" => {
+                        blocks.push(BlockLayout {
+                            decorators: vec![Decorator::BlockQuote],
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+                    }
+                    "paragraph" => {
+                        blocks.push(BlockLayout {
+                            decorators: Vec::new(),
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+                    }
+                    "inline" | "pipe_table_cell" => {
+                        inline_tree_ranges.push((attr_stack.clone(), node.range().clone()));
+                        let buffer_id = inline_tree_ranges.len() - 1;
+                        if blocks[curr_blk_id.expect("current block is none!")]
+                            .buffer_id
+                            .replace(buffer_id)
+                            .is_some()
+                        {
+                            panic!("buffer id for block id {:?} is already set!", curr_blk_id);
+                        }
+                    }
+                    "list_marker_minus" => {
+                        blocks.push(BlockLayout {
+                            decorators: vec![Decorator::Bullet],
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+                    }
+                    _ => {}
+                };
+
+                if cursor.goto_first_child() {
+                    continue;
+                } else {
+                    entering = false;
+                }
+            } else {
+                match node.kind() {
+                    "atx_heading" => {
+                        let _ = attr_stack.pop();
+                        curr_blk_id =
+                            blocks[curr_blk_id.expect("current block id is none!")].parent_id;
+                    }
+                    "list_marker_minus" => {
+                        curr_blk_id =
+                            blocks[curr_blk_id.expect("current block is none!")].parent_id;
+                    }
+                    "paragraph" => {
+                        curr_blk_id =
+                            blocks[curr_blk_id.expect("current block is none!")].parent_id;
+                    }
+                    "block_quote" => {
+                        curr_blk_id =
+                            blocks[curr_blk_id.expect("current block is none!")].parent_id;
+                    }
+                    _ => {}
+                }
+
+                if cursor.goto_next_sibling() {
+                    entering = true;
+                    continue;
+                } else if cursor.goto_parent() {
+                    entering = false;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+        drop(cursor);
+        let buffers = inline_tree_ranges
+            .iter()
+            .map(|(attr_stack, range)| self.layout_inline_node(attr_stack, range, font_system))
+            .collect();
+        LayoutState {
+            roots,
+            blocks,
+            buffers,
+            metrics: self.base_metrics,
+        }
+    }
+}
+
+impl LayoutState {
+    pub fn draw<DrawFn>(&self, f: &mut DrawFn)
+    where
+        DrawFn: FnMut(DrawCmd),
+    {
+        let mut y_offset = 0.0;
+        let mut x_offset = 0.0;
+        for root_id in &self.roots {
+            let blk = &self.blocks[*root_id];
+            (_, y_offset) = self.draw_block(f, blk, y_offset, x_offset);
+        }
+    }
+
+    fn draw_block<DrawFn>(
+        &self,
+        f: &mut DrawFn,
+        block: &BlockLayout,
+        mut y_offset: f32,
+        mut x_offset: f32,
+    ) -> (f32, f32)
+    where
+        DrawFn: FnMut(DrawCmd),
+    {
+        let (x_start, y_start) = (x_offset, y_offset);
+        for decorator in &block.decorators {
+            match decorator {
+                Decorator::Bullet => {
+                    let radius = self.metrics.line_height / 5.0;
+                    f(DrawCmd::FillCircle {
+                        x: x_offset + radius,
+                        y: y_offset + self.metrics.line_height / 2.0,
+                        r: radius,
+                        color: Color::rgba(0, 0, 0, 255),
+                    });
+                    x_offset = x_offset + 4.0 * radius;
+                }
+                Decorator::BlockQuote => {
+                    // adjust the offset of the child blocks, draw the block quote
+                    // later when we know the actual height of the block
+                    x_offset = x_offset + self.metrics.line_height / 3.0;
+                }
+            }
+        }
+        if let Some(bid) = block.buffer_id {
+            let buffer = &self.buffers[bid];
+            let mut buffer_height = 0.0;
+            for lrun in buffer.layout_runs() {
+                buffer_height += lrun.line_height;
+                let glyph_runs = GlyphRun::from_layout_run(&lrun, y_offset, x_offset);
+                for grun in glyph_runs {
+                    f(DrawCmd::GlyphRun(grun));
+                }
+            }
+            y_offset += buffer_height;
+        }
+
+        for cid in &block.child_ids {
+            let child = &self.blocks[*cid];
+            (x_offset, y_offset) = self.draw_block(f, &child, y_offset, x_offset);
+        }
+
+        for decorator in &block.decorators {
+            match decorator {
+                Decorator::BlockQuote => {
+                    f(DrawCmd::Line {
+                        x_start,
+                        y_start,
+                        x_end: x_start,
+                        y_end: y_offset,
+                        width: self.metrics.line_height / 10.0,
+                        color: Color::rgba(0, 0, 0, 255),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        (x_offset, y_offset)
+    }
+}
