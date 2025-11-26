@@ -36,6 +36,7 @@ struct App {
     context: Option<softbuffer::Context<Rc<Window>>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
 
+    font_system: FontSystem,
     doc_state: DocumentState,
     plain: Buffer,
 
@@ -46,13 +47,14 @@ struct App {
 
 impl App {
     fn new(md: &str) -> Result<Self> {
+        let mut font_system = FontSystem::new();
         let mut doc_state = DocumentState::new(Rope::from_str(md))?;
-        let _ = doc_state.layout();
+        let _ = doc_state.layout(&mut font_system);
 
-        let mut plain = Buffer::new(&mut doc_state.font_system, doc_state.base_metrics);
+        let mut plain = Buffer::new(&mut font_system, doc_state.base_metrics);
         let plain_attrs = Attrs::new();
         plain.set_text(
-            &mut doc_state.font_system,
+            &mut font_system,
             "PLAIN TEST: If you can read this, rendering is working.",
             &plain_attrs,
             cosmic_text::Shaping::Advanced,
@@ -62,6 +64,7 @@ impl App {
             window: None,
             context: None,
             surface: None,
+            font_system,
             doc_state,
             plain,
             bg_color: tiny_skia::Color::from_rgba8(0x22, 0x22, 0x22, 0xFF),
@@ -155,28 +158,27 @@ impl ApplicationHandler for App {
 
                 // ---------- 2) Draw MARKDOWN blocks ----------
                 let mut cache = SwashCache::new();
-                let mut layout = self.doc_state.layout();
+                let mut layout = self.doc_state.layout(&mut self.font_system);
                 for blk in &mut layout.blocks {
                     if let Some(buffer_id) = blk.buffer_id {
-                        let mut buf = &mut layout.buffers[buffer_id];
-                        let org_x = blk.indent_level as i32 * 5i32;
-                        buf.set_size(&mut self.doc_state.font_system, Some(layout_width), None);
+                        let buf = &mut layout.buffers[buffer_id];
+                        buf.set_size(&mut self.font_system, Some(layout_width), None);
                         buf.draw(
-                            &mut self.doc_state.font_system,
+                            &mut self.font_system,
                             &mut cache,
                             self.plain_color,
-                            |x, y, w, h, c| draw_rect(org_x, origin_y, x, y, w, h, c),
+                            |x, y, w, h, c| draw_rect(origin_x, origin_y, x, y, w, h, c),
                         );
                         origin_y +=
-                            buffer_height(&mut buf, &mut self.doc_state.font_system) + LINE_SPACING;
+                            buffer_height(buf, &mut self.font_system) + LINE_SPACING;
                     }
                 }
 
                 // ---------- 1) Draw PLAIN TEXT ----------
                 self.plain
-                    .set_size(&mut self.doc_state.font_system, Some(layout_width), None);
+                    .set_size(&mut self.font_system, Some(layout_width), None);
                 self.plain.draw(
-                    &mut self.doc_state.font_system,
+                    &mut self.font_system,
                     &mut cache,
                     self.md_color,
                     |x, y, w, h, c| draw_rect(origin_x, origin_y, x, y, w, h, c),
