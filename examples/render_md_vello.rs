@@ -26,7 +26,7 @@ fn main() -> Result<()> {
     let mut fs = FontSystem::new();
 
     // 2) Build the markdown document and produce a layout with the host FontSystem
-    let src = Rope::from("# Hello\n\n>Dis is *Vello*\n\n- Point 1.");
+    let src = Rope::from("# Hello\n\nTesting the renderer\n\n>Dis is *Vello*\n\n- Point 1.");
     let mut doc = DocumentState::new(src)?;
     // Assume you refactored: `layout(&mut FontSystem)` (no internal FS in DocumentState)
     let layout = doc.layout(&mut fs);
