@@ -4,142 +4,329 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cosmic_text::Color as TextColor;
-use cosmic_text::{FontSystem, fontdb};
-use vello::kurbo::{BezPath, Circle, Point, Shape as _};
-use vello::peniko::{Blob, Color, Font};
-use vello_cpu::Glyph;
-use vello_cpu::Pixmap;
-use vello_cpu::RenderContext;
-use vello_cpu::RenderMode;
+use cosmic_text::{fontdb, FontSystem};
+use vello::kurbo::{Affine, Circle, Line, Stroke};
+use vello::peniko::{Blob, Brush, Color, Fill, FontData};
+use vello::util::{RenderContext, RenderSurface};
+use vello::wgpu;
+use vello::{AaConfig, Glyph, Renderer, RendererOptions, Scene};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::window::Window;
 
-fn to_peniko(c: TextColor) -> Color {
+use tsmd::{DocumentState, DrawCmd};
+
+const PADDING: f32 = 12.0;
+
+fn to_vello_color(c: TextColor) -> Color {
     Color::from_rgba8(c.r(), c.g(), c.b(), c.a())
 }
 
-// use your crate types
-use tsmd::{DocumentState, DrawCmd};
+#[derive(Debug)]
+enum RenderState {
+    Active {
+        surface: Box<RenderSurface<'static>>,
+        valid_surface: bool,
+        window: Arc<Window>,
+    },
+    Suspended(Option<Arc<Window>>),
+}
+
+struct App {
+    context: RenderContext,
+    renderers: Vec<Option<Renderer>>,
+    state: RenderState,
+    scene: Scene,
+    scene_size: (u32, u32), // Track the size the scene was built for
+
+    font_system: FontSystem,
+    font_cache: HashMap<fontdb::ID, FontData>,
+    doc_state: DocumentState,
+}
+
+impl App {
+    fn new(md: &str) -> Result<Self> {
+        let font_system = FontSystem::new();
+        let doc_state = DocumentState::new(Rope::from_str(md))?;
+
+        Ok(Self {
+            context: RenderContext::new(),
+            renderers: vec![],
+            state: RenderState::Suspended(None),
+            scene: Scene::new(),
+            scene_size: (0, 0),
+            font_system,
+            font_cache: HashMap::new(),
+            doc_state,
+        })
+    }
+
+    fn render_document(&mut self) {
+        self.scene.reset();
+
+        // Layout the document
+        let layout = self.doc_state.layout(&mut self.font_system);
+
+        // Origin offset for content positioning
+        let ox = PADDING;
+        let oy = PADDING;
+
+        // Process draw commands
+        layout.draw(&mut |cmd: DrawCmd| {
+            match &cmd {
+                DrawCmd::GlyphRun(gr) => {
+                    // Get or create the vello FontData from cosmic-text's font ID
+                    let font = self.font_cache.entry(gr.id).or_insert_with(|| {
+                        let (bytes, idx) = self
+                            .font_system
+                            .db()
+                            .with_face_data(gr.id, |data, idx| (data.to_vec(), idx))
+                            .expect("font id not found in FontSystem DB");
+                        FontData::new(Blob::new(Arc::new(bytes)), idx as u32)
+                    });
+
+                    let color = to_vello_color(gr.color);
+                    let brush = Brush::Solid(color);
+
+                    // Convert cosmic-text glyphs to vello glyphs
+                    let glyphs: Vec<Glyph> = gr
+                        .glyphs
+                        .iter()
+                        .map(|g| Glyph {
+                            id: g.id as u32,
+                            x: g.x,
+                            y: g.y,
+                        })
+                        .collect();
+
+                    self.scene
+                        .draw_glyphs(font)
+                        .font_size(gr.size)
+                        .transform(Affine::translate((ox as f64, oy as f64)))
+                        .brush(&brush)
+                        .draw(Fill::NonZero, glyphs.into_iter());
+                }
+                DrawCmd::FillCircle { x, y, r, color } => {
+                    let circle = Circle::new(
+                        ((*x + ox) as f64, (*y + oy) as f64),
+                        *r as f64,
+                    );
+                    let color = to_vello_color(*color);
+                    self.scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &circle);
+                }
+                DrawCmd::Line {
+                    x_start,
+                    y_start,
+                    x_end,
+                    y_end,
+                    width: stroke_w,
+                    color,
+                } => {
+                    let line = Line::new(
+                        ((*x_start + ox) as f64, (*y_start + oy) as f64),
+                        ((*x_end + ox) as f64, (*y_end + oy) as f64),
+                    );
+                    let stroke = Stroke::new(*stroke_w as f64);
+                    let color = to_vello_color(*color);
+                    self.scene.stroke(&stroke, Affine::IDENTITY, color, None, &line);
+                }
+            }
+        });
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let RenderState::Suspended(cached_window) = &mut self.state else {
+            return;
+        };
+
+        let window = cached_window
+            .take()
+            .unwrap_or_else(|| create_winit_window(event_loop));
+
+        let size = window.inner_size();
+        // Use Immediate to reduce resize flicker on macOS
+        // See: https://github.com/gfx-rs/wgpu/issues/1168
+        let surface_future = self.context.create_surface(
+            window.clone(),
+            size.width,
+            size.height,
+            wgpu::PresentMode::Immediate,
+        );
+        let surface = pollster::block_on(surface_future).expect("Error creating surface");
+
+        self.renderers
+            .resize_with(self.context.devices.len(), || None);
+        self.renderers[surface.dev_id]
+            .get_or_insert_with(|| create_vello_renderer(&self.context, &surface));
+
+        self.state = RenderState::Active {
+            surface: Box::new(surface),
+            valid_surface: true,
+            window,
+        };
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        if let RenderState::Active { window, .. } = &self.state {
+            self.state = RenderState::Suspended(Some(window.clone()));
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        // Check if event is for our window
+        let is_our_window = match &self.state {
+            RenderState::Active { window, .. } => window.id() == window_id,
+            _ => false,
+        };
+        if !is_our_window {
+            return;
+        }
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+
+            WindowEvent::Resized(size) => {
+                if let RenderState::Active {
+                    surface,
+                    valid_surface,
+                    window,
+                } = &mut self.state
+                {
+                    if size.width != 0 && size.height != 0 {
+                        self.context.resize_surface(surface, size.width, size.height);
+                        *valid_surface = true;
+                        window.request_redraw();
+                    } else {
+                        *valid_surface = false;
+                    }
+                }
+            }
+
+            WindowEvent::RedrawRequested => {
+                // First, get the current size (read-only borrow)
+                let (width, height, valid, dev_id) = match &self.state {
+                    RenderState::Active {
+                        surface,
+                        valid_surface,
+                        ..
+                    } => (
+                        surface.config.width,
+                        surface.config.height,
+                        *valid_surface,
+                        surface.dev_id,
+                    ),
+                    _ => return,
+                };
+
+                if !valid {
+                    return;
+                }
+
+                // Only rebuild the scene if the size changed
+                if self.scene_size != (width, height) {
+                    self.render_document();
+                    self.scene_size = (width, height);
+                }
+
+                // Now borrow mutably for rendering
+                let RenderState::Active { surface, .. } = &mut self.state else {
+                    return;
+                };
+
+                let device_handle = &self.context.devices[dev_id];
+
+                // Render to texture
+                self.renderers[surface.dev_id]
+                    .as_mut()
+                    .unwrap()
+                    .render_to_texture(
+                        &device_handle.device,
+                        &device_handle.queue,
+                        &self.scene,
+                        &surface.target_view,
+                        &vello::RenderParams {
+                            base_color: Color::from_rgba8(255, 255, 255, 255),
+                            width,
+                            height,
+                            antialiasing_method: AaConfig::Msaa16,
+                        },
+                    )
+                    .expect("failed to render to surface");
+
+                // Copy to surface and present
+                let surface_texture = surface
+                    .surface
+                    .get_current_texture()
+                    .expect("failed to get surface texture");
+
+                let mut encoder =
+                    device_handle
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("Surface Blit"),
+                        });
+                surface.blitter.copy(
+                    &device_handle.device,
+                    &mut encoder,
+                    &surface.target_view,
+                    &surface_texture
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default()),
+                );
+                device_handle.queue.submit([encoder.finish()]);
+                surface_texture.present();
+
+                device_handle.device.poll(wgpu::PollType::Poll).unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn create_winit_window(event_loop: &ActiveEventLoop) -> Arc<Window> {
+    let attr = Window::default_attributes()
+        .with_inner_size(LogicalSize::new(900, 700))
+        .with_resizable(true)
+        .with_title("tsmd markdown (Vello GPU)");
+    Arc::new(event_loop.create_window(attr).unwrap())
+}
+
+fn create_vello_renderer(render_cx: &RenderContext, surface: &RenderSurface<'_>) -> Renderer {
+    Renderer::new(
+        &render_cx.devices[surface.dev_id].device,
+        RendererOptions::default(),
+    )
+    .expect("Couldn't create renderer")
+}
 
 fn main() -> Result<()> {
     env_logger::init();
-    // 1) Host app owns a single FontSystem (externally managed fonts)
-    //    You can swap to new_with_locale_and_db(...) if you prefer.
-    let mut fs = FontSystem::new();
 
-    // 2) Build the markdown document and produce a layout with the host FontSystem
-    let src = Rope::from("# Hello\n\nTesting the renderer\n\n>Dis is *Vello*\n\n- Point 1.");
-    let mut doc = DocumentState::new(src)?;
-    // Assume you refactored: `layout(&mut FontSystem)` (no internal FS in DocumentState)
-    let layout = doc.layout(&mut fs);
+    let md = r#"# Heading One
+Some *italic* text and a regular paragraph that should wrap when the window is narrow.
+## Heading Two
+Another paragraph.
+- First item
+- Second item with *emphasis*
 
-    // 3) Create a Vello CPU render target
-    let (width, height) = (800u16, 240u16);
-    let mut rc = RenderContext::new(width, height);
-    rc.reset();
+> This is a blockquote
+> with multiple lines
 
-    // 4) Cache to resolve fontdb::ID -> vello::Font once
-    let mut font_cache: HashMap<fontdb::ID, Font> = HashMap::new();
+1. Numbered item
+2. Another numbered item
+"#;
 
-    // Clear ONCE, before drawing any runs.
-    rc.set_paint(Color::from_rgba8(255, 255, 255, 255));
-    rc.fill_rect(&vello::kurbo::Rect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: width as f64,
-        y1: height as f64,
-    });
-
-    let mut draw_fn = |cmd: DrawCmd| {
-        match &cmd {
-            DrawCmd::GlyphRun(gr) => {
-                // Resolve the face bytes from the single, external FontSystem
-                let font = font_cache.entry(gr.id).or_insert_with(|| {
-                    let (bytes, idx) = fs
-                        .db()
-                        .with_face_data(gr.id, |data, idx| (data.to_vec(), idx))
-                        .expect("font id not found in FontSystem DB");
-                    Font::new(Blob::new(Arc::new(bytes)), idx as u32)
-                });
-
-                // For debugging: force opaque black so it’s visible against white.
-                // Replace with gr.color.* if you know your colors are correct/opaque.
-                rc.set_paint(Color::from_rgba8(0, 0, 0, 255));
-
-                rc.glyph_run(font)
-                    .font_size(gr.size)
-                    .fill_glyphs(gr.glyphs.iter().map(|g| Glyph {
-                        id: g.id as u32,
-                        x: g.x + (width as f32) / 2.0,
-                        y: g.y + (height as f32) / 2.0,
-                    }));
-            }
-            DrawCmd::FillCircle { x, y, r, color } => {
-                let circle = Circle::new(
-                    Point::new(
-                        (*x + (width as f32) / 2.0) as f64,
-                        (*y + (height as f32) / 2.0) as f64,
-                    ),
-                    *r as f64,
-                );
-                let path = circle.to_path(0.1);
-                rc.set_paint(to_peniko(*color));
-                rc.fill_path(&path);
-            }
-
-            DrawCmd::Line {
-                x_start,
-                y_start,
-                x_end,
-                y_end,
-                width: stroke_w,
-                color,
-            } => {
-                // Translate to the same centered coordinate system used above
-                let ox = (width as f32) / 2.0;
-                let oy = (height as f32) / 2.0;
-
-                let xs = *x_start + ox;
-                let ys = *y_start + oy;
-                let xe = *x_end + ox;
-                let ye = *y_end + oy;
-
-                let dx = xe - xs;
-                let dy = ye - ys;
-                let len = (dx * dx + dy * dy).sqrt();
-                let nx = -dy / len; // unit normal x
-                let ny = dx / len; // unit normal y
-                let hw = *stroke_w / 2.0; // half width
-
-                let p0 = (xs + nx * hw, ys + ny * hw);
-                let p1 = (xe + nx * hw, ye + ny * hw);
-                let p2 = (xe - nx * hw, ye - ny * hw);
-                let p3 = (xs - nx * hw, ys - ny * hw);
-
-                let mut path = BezPath::new();
-                path.move_to((p0.0 as f64, p0.1 as f64));
-                path.line_to((p1.0 as f64, p1.1 as f64));
-                path.line_to((p2.0 as f64, p2.1 as f64));
-                path.line_to((p3.0 as f64, p3.1 as f64));
-                path.close_path();
-
-                rc.set_paint(to_peniko(*color));
-                rc.fill_path(&path);
-            }
-        }
-    };
-
-    // 5) Draw via YOUR callback API (closure is FnMut because it mutates rc & font_cache)
-    layout.draw(&mut draw_fn);
-
-    // 6) Save the result
-    let mut pixmap = Pixmap::new(width, height);
-    rc.render_to_pixmap(&mut pixmap, RenderMode::default());
-    image::save_buffer(
-        "out.png",
-        pixmap.data_as_u8_slice(),
-        width.into(),
-        height.into(),
-        image::ExtendedColorType::Rgba8,
-    )?;
-    println!("Wrote out.png");
+    let mut app = App::new(md)?;
+    let event_loop = EventLoop::new()?;
+    event_loop.run_app(&mut app)?;
     Ok(())
 }
