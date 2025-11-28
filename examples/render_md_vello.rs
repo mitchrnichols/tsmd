@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cosmic_text::Color as TextColor;
 use cosmic_text::{fontdb, FontSystem};
 use vello::kurbo::{Affine, Circle, Line, Stroke};
-use vello::peniko::{Blob, Brush, Color, Fill, FontData};
+use vello::peniko::{Blob, Brush, Color, Fill, Font};
 use vello::util::{RenderContext, RenderSurface};
 use vello::wgpu;
 use vello::{AaConfig, Glyph, Renderer, RendererOptions, Scene};
@@ -40,9 +40,10 @@ struct App {
     state: RenderState,
     scene: Scene,
     scene_size: (u32, u32), // Track the size the scene was built for
+    scale_factor: f64,
 
     font_system: FontSystem,
-    font_cache: HashMap<fontdb::ID, FontData>,
+    font_cache: HashMap<fontdb::ID, Font>,
     doc_state: DocumentState,
 }
 
@@ -57,6 +58,7 @@ impl App {
             state: RenderState::Suspended(None),
             scene: Scene::new(),
             scene_size: (0, 0),
+            scale_factor: 1.0,
             font_system,
             font_cache: HashMap::new(),
             doc_state,
@@ -73,45 +75,48 @@ impl App {
         let ox = PADDING;
         let oy = PADDING;
 
+        // Scale factor to account for HiDPI displays
+        let scale = self.scale_factor as f32;
+
         // Process draw commands
         layout.draw(&mut |cmd: DrawCmd| {
             match &cmd {
                 DrawCmd::GlyphRun(gr) => {
-                    // Get or create the vello FontData from cosmic-text's font ID
+                    // Get or create the vello Font from cosmic-text's font ID
                     let font = self.font_cache.entry(gr.id).or_insert_with(|| {
                         let (bytes, idx) = self
                             .font_system
                             .db()
                             .with_face_data(gr.id, |data, idx| (data.to_vec(), idx))
                             .expect("font id not found in FontSystem DB");
-                        FontData::new(Blob::new(Arc::new(bytes)), idx as u32)
+                        Font::new(Blob::new(Arc::new(bytes)), idx as u32)
                     });
 
                     let color = to_vello_color(gr.color);
                     let brush = Brush::Solid(color);
 
-                    // Convert cosmic-text glyphs to vello glyphs
+                    // Convert cosmic-text glyphs to vello glyphs, scaling positions
                     let glyphs: Vec<Glyph> = gr
                         .glyphs
                         .iter()
                         .map(|g| Glyph {
                             id: g.id as u32,
-                            x: g.x,
-                            y: g.y,
+                            x: g.x * scale,
+                            y: g.y * scale,
                         })
                         .collect();
 
                     self.scene
                         .draw_glyphs(font)
-                        .font_size(gr.size)
-                        .transform(Affine::translate((ox as f64, oy as f64)))
+                        .font_size(gr.size * scale)
+                        .transform(Affine::translate((ox as f64 * scale as f64, oy as f64 * scale as f64)))
                         .brush(&brush)
                         .draw(Fill::NonZero, glyphs.into_iter());
                 }
                 DrawCmd::FillCircle { x, y, r, color } => {
                     let circle = Circle::new(
-                        ((*x + ox) as f64, (*y + oy) as f64),
-                        *r as f64,
+                        ((*x + ox) as f64 * scale as f64, (*y + oy) as f64 * scale as f64),
+                        *r as f64 * scale as f64,
                     );
                     let color = to_vello_color(*color);
                     self.scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &circle);
@@ -125,10 +130,10 @@ impl App {
                     color,
                 } => {
                     let line = Line::new(
-                        ((*x_start + ox) as f64, (*y_start + oy) as f64),
-                        ((*x_end + ox) as f64, (*y_end + oy) as f64),
+                        ((*x_start + ox) as f64 * scale as f64, (*y_start + oy) as f64 * scale as f64),
+                        ((*x_end + ox) as f64 * scale as f64, (*y_end + oy) as f64 * scale as f64),
                     );
-                    let stroke = Stroke::new(*stroke_w as f64);
+                    let stroke = Stroke::new(*stroke_w as f64 * scale as f64);
                     let color = to_vello_color(*color);
                     self.scene.stroke(&stroke, Affine::IDENTITY, color, None, &line);
                 }
@@ -147,6 +152,7 @@ impl ApplicationHandler for App {
             .take()
             .unwrap_or_else(|| create_winit_window(event_loop));
 
+        self.scale_factor = window.scale_factor();
         let size = window.inner_size();
         // Use Immediate to reduce resize flicker on macOS
         // See: https://github.com/gfx-rs/wgpu/issues/1168
@@ -201,6 +207,7 @@ impl ApplicationHandler for App {
                     window,
                 } = &mut self.state
                 {
+                    self.scale_factor = window.scale_factor();
                     if size.width != 0 && size.height != 0 {
                         self.context.resize_surface(surface, size.width, size.height);
                         *valid_surface = true;
@@ -208,6 +215,14 @@ impl ApplicationHandler for App {
                     } else {
                         *valid_surface = false;
                     }
+                }
+            }
+
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale_factor = scale_factor;
+                self.scene_size = (0, 0); // Force scene rebuild
+                if let RenderState::Active { window, .. } = &self.state {
+                    window.request_redraw();
                 }
             }
 
@@ -285,7 +300,7 @@ impl ApplicationHandler for App {
                 device_handle.queue.submit([encoder.finish()]);
                 surface_texture.present();
 
-                device_handle.device.poll(wgpu::PollType::Poll).unwrap();
+                device_handle.device.poll(wgpu::Maintain::Poll);
             }
             _ => {}
         }

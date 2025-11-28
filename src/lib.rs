@@ -222,6 +222,29 @@ impl DocumentState {
                             attr_stack.push(new_attrs);
                             span_start = node.range().start_byte + 1; // +1 to skip emphasis delimiter
                         }
+                        ">" => {
+                            // Block quote continuation marker - output text before it, then skip it and any following space
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().start_byte;
+                            if span_stop > span_start {
+                                let slice = self.source.byte_slice(span_start..span_stop);
+                                spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
+                            }
+                            // Skip the ">" and any following whitespace (typically "> ")
+                            let mut skip_end = node.range().end_byte;
+                            while skip_end < range.end_byte {
+                                if let Some(ch) = self.source.get_char(self.source.byte_to_char(skip_end)) {
+                                    if ch == ' ' || ch == '\t' {
+                                        skip_end += 1;
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            span_start = skip_end;
+                        }
                         _ => {}
                     }
                     if !cursor.goto_first_child() {
