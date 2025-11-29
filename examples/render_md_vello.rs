@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cosmic_text::Color as TextColor;
-use cosmic_text::{fontdb, FontSystem};
+use cosmic_text::{FontSystem, fontdb};
 use vello::kurbo::{Affine, Circle, Line, Stroke};
 use vello::peniko::{Blob, Brush, Color, Fill, Font};
 use vello::util::{RenderContext, RenderSurface};
@@ -26,11 +26,7 @@ fn to_vello_color(c: TextColor) -> Color {
 
 #[derive(Debug)]
 enum RenderState {
-    Active {
-        surface: Box<RenderSurface<'static>>,
-        valid_surface: bool,
-        window: Arc<Window>,
-    },
+    Active { surface: Box<RenderSurface<'static>>, valid_surface: bool, window: Arc<Window> },
     Suspended(Option<Arc<Window>>),
 }
 
@@ -96,15 +92,8 @@ impl App {
                     let brush = Brush::Solid(color);
 
                     // Convert cosmic-text glyphs to vello glyphs, scaling positions
-                    let glyphs: Vec<Glyph> = gr
-                        .glyphs
-                        .iter()
-                        .map(|g| Glyph {
-                            id: g.id as u32,
-                            x: g.x * scale,
-                            y: g.y * scale,
-                        })
-                        .collect();
+                    let glyphs: Vec<Glyph> =
+                        gr.glyphs.iter().map(|g| Glyph { id: g.id as u32, x: g.x * scale, y: g.y * scale }).collect();
 
                     self.scene
                         .draw_glyphs(font)
@@ -121,14 +110,7 @@ impl App {
                     let color = to_vello_color(*color);
                     self.scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &circle);
                 }
-                DrawCmd::Line {
-                    x_start,
-                    y_start,
-                    x_end,
-                    y_end,
-                    width: stroke_w,
-                    color,
-                } => {
+                DrawCmd::Line { x_start, y_start, x_end, y_end, width: stroke_w, color } => {
                     let line = Line::new(
                         ((*x_start + ox) as f64 * scale as f64, (*y_start + oy) as f64 * scale as f64),
                         ((*x_end + ox) as f64 * scale as f64, (*y_end + oy) as f64 * scale as f64),
@@ -148,32 +130,20 @@ impl ApplicationHandler for App {
             return;
         };
 
-        let window = cached_window
-            .take()
-            .unwrap_or_else(|| create_winit_window(event_loop));
+        let window = cached_window.take().unwrap_or_else(|| create_winit_window(event_loop));
 
         self.scale_factor = window.scale_factor();
         let size = window.inner_size();
         // Use Immediate to reduce resize flicker on macOS
         // See: https://github.com/gfx-rs/wgpu/issues/1168
-        let surface_future = self.context.create_surface(
-            window.clone(),
-            size.width,
-            size.height,
-            wgpu::PresentMode::Immediate,
-        );
+        let surface_future =
+            self.context.create_surface(window.clone(), size.width, size.height, wgpu::PresentMode::Immediate);
         let surface = pollster::block_on(surface_future).expect("Error creating surface");
 
-        self.renderers
-            .resize_with(self.context.devices.len(), || None);
-        self.renderers[surface.dev_id]
-            .get_or_insert_with(|| create_vello_renderer(&self.context, &surface));
+        self.renderers.resize_with(self.context.devices.len(), || None);
+        self.renderers[surface.dev_id].get_or_insert_with(|| create_vello_renderer(&self.context, &surface));
 
-        self.state = RenderState::Active {
-            surface: Box::new(surface),
-            valid_surface: true,
-            window,
-        };
+        self.state = RenderState::Active { surface: Box::new(surface), valid_surface: true, window };
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -182,12 +152,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        window_id: winit::window::WindowId,
-        event: WindowEvent,
-    ) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: winit::window::WindowId, event: WindowEvent) {
         // Check if event is for our window
         let is_our_window = match &self.state {
             RenderState::Active { window, .. } => window.id() == window_id,
@@ -201,12 +166,7 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
 
             WindowEvent::Resized(size) => {
-                if let RenderState::Active {
-                    surface,
-                    valid_surface,
-                    window,
-                } = &mut self.state
-                {
+                if let RenderState::Active { surface, valid_surface, window } = &mut self.state {
                     self.scale_factor = window.scale_factor();
                     if size.width != 0 && size.height != 0 {
                         self.context.resize_surface(surface, size.width, size.height);
@@ -229,16 +189,9 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 // First, get the current size (read-only borrow)
                 let (width, height, valid, dev_id) = match &self.state {
-                    RenderState::Active {
-                        surface,
-                        valid_surface,
-                        ..
-                    } => (
-                        surface.config.width,
-                        surface.config.height,
-                        *valid_surface,
-                        surface.dev_id,
-                    ),
+                    RenderState::Active { surface, valid_surface, .. } => {
+                        (surface.config.width, surface.config.height, *valid_surface, surface.dev_id)
+                    }
                     _ => return,
                 };
 
@@ -278,24 +231,16 @@ impl ApplicationHandler for App {
                     .expect("failed to render to surface");
 
                 // Copy to surface and present
-                let surface_texture = surface
-                    .surface
-                    .get_current_texture()
-                    .expect("failed to get surface texture");
+                let surface_texture = surface.surface.get_current_texture().expect("failed to get surface texture");
 
-                let mut encoder =
-                    device_handle
-                        .device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("Surface Blit"),
-                        });
+                let mut encoder = device_handle
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Surface Blit") });
                 surface.blitter.copy(
                     &device_handle.device,
                     &mut encoder,
                     &surface.target_view,
-                    &surface_texture
-                        .texture
-                        .create_view(&wgpu::TextureViewDescriptor::default()),
+                    &surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default()),
                 );
                 device_handle.queue.submit([encoder.finish()]);
                 surface_texture.present();
@@ -316,11 +261,8 @@ fn create_winit_window(event_loop: &ActiveEventLoop) -> Arc<Window> {
 }
 
 fn create_vello_renderer(render_cx: &RenderContext, surface: &RenderSurface<'_>) -> Renderer {
-    Renderer::new(
-        &render_cx.devices[surface.dev_id].device,
-        RendererOptions::default(),
-    )
-    .expect("Couldn't create renderer")
+    Renderer::new(&render_cx.devices[surface.dev_id].device, RendererOptions::default())
+        .expect("Couldn't create renderer")
 }
 
 fn main() -> Result<()> {

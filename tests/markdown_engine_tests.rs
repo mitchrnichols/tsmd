@@ -125,3 +125,54 @@ fn heading_line_height_is_larger_than_paragraph() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn blockquote_removes_continuation_markers() -> Result<()> {
+    let md = "> This is a blockquote\n> with multiple lines";
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Check that the buffer text doesn't contain ">" (the continuation marker should be stripped)
+    for (i, buf) in state.buffers.iter().enumerate() {
+        for run in buf.layout_runs() {
+            assert!(
+                !run.text.contains(">"),
+                "Buffer {} contains '>' character: {:?}",
+                i,
+                run.text
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ordered_list_creates_numbered_items() -> Result<()> {
+    use tsmd::Decorator;
+
+    let md = "1. First item\n2. Second item\n3. Third item";
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Should create 3 list_item blocks
+    assert!(state.blocks.len() >= 3, "expected at least 3 blocks, got {}", state.blocks.len());
+
+    // Verify that blocks have NumberedItem decorators with valid buffer IDs
+    let mut numbered_decorators = 0;
+    for block in &state.blocks {
+        if let Some(Decorator::NumberedItem(buffer_id)) = &block.decorator {
+            // Verify the buffer exists and has content
+            assert!(*buffer_id < state.buffers.len(), "buffer_id out of bounds");
+            let buffer = &state.buffers[*buffer_id];
+            assert!(buffer.layout_runs().count() > 0, "marker buffer should have layout runs");
+            numbered_decorators += 1;
+        }
+    }
+
+    assert_eq!(numbered_decorators, 3, "expected 3 numbered item decorators, got {}", numbered_decorators);
+
+    Ok(())
+}

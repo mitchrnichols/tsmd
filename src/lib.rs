@@ -25,6 +25,7 @@ type AttrStack<'a> = Vec<Attrs<'a>>;
 
 pub enum Decorator {
     Bullet,
+    NumberedItem(usize), // buffer_id for the shaped marker text
     BlockQuote,
 }
 
@@ -315,6 +316,7 @@ impl DocumentState {
         let mut curr_blk_id: Option<usize> = None;
         attr_stack.push(Attrs::new().metrics(self.base_metrics));
         let mut inline_tree_ranges: Vec<(AttrStack, Range)> = Vec::new();
+        let mut marker_texts: Vec<(usize, String)> = Vec::new(); // (block_id, marker_text)
         let mut cursor = self.blk_tree.walk();
         let mut entering = true;
         let mut roots = Vec::new();
@@ -406,6 +408,16 @@ impl DocumentState {
                             blocks[id].decorator = Some(Decorator::Bullet);
                         }
                     }
+                    "list_marker_dot" => {
+                        if let Some(id) = curr_blk_id {
+                            let range = node.range();
+                            let marker_text =
+                                self.source.byte_slice(range.start_byte..range.end_byte).as_str().unwrap_or("1.");
+                            // Extract just the number part (e.g., "1. " -> "1.")
+                            let number_text = marker_text.trim_end().to_string();
+                            marker_texts.push((id, number_text));
+                        }
+                    }
                     _ => {}
                 };
 
@@ -438,10 +450,23 @@ impl DocumentState {
             }
         }
         drop(cursor);
-        let buffers = inline_tree_ranges
+
+        // Create inline buffers first (keeps existing buffer_id references valid)
+        let mut buffers: Vec<Buffer> = inline_tree_ranges
             .iter()
             .map(|(attr_stack, range)| self.layout_inline_node(attr_stack, range, font_system))
             .collect();
+
+        // Create marker buffers and update decorators with buffer IDs
+        for (block_id, marker_text) in marker_texts {
+            let mut buffer = Buffer::new(font_system, self.base_metrics);
+            buffer.set_text(font_system, &marker_text, &Attrs::new(), cosmic_text::Shaping::Advanced);
+            buffer.shape_until_scroll(font_system, false);
+            let buffer_id = buffers.len();
+            buffers.push(buffer);
+            blocks[block_id].decorator = Some(Decorator::NumberedItem(buffer_id));
+        }
+
         LayoutState { roots, blocks, buffers, metrics: self.base_metrics }
     }
 }
@@ -479,6 +504,22 @@ impl LayoutState {
                     trace!("Drawing round bullet with center: ({}, {}) and radius: {}", x_center, y_center, radius);
                     f(DrawCmd::FillCircle { x: x_center, y: y_center, r: radius, color: Color::rgba(0, 0, 0, 255) });
                     x_offset = x_offset + 4.0 * radius;
+                }
+                Decorator::NumberedItem(buffer_id) => {
+                    let buffer = &self.buffers[*buffer_id];
+                    let mut marker_width = 0.0f32;
+                    for lrun in buffer.layout_runs() {
+                        // Track the width from the rightmost glyph
+                        for g in lrun.glyphs.iter() {
+                            marker_width = marker_width.max(g.x + g.w);
+                        }
+                        let glyph_runs = GlyphRun::from_layout_run(&lrun, y_offset, x_offset);
+                        for grun in glyph_runs {
+                            f(DrawCmd::GlyphRun(grun));
+                        }
+                    }
+                    // Add spacing after the marker
+                    x_offset = x_offset + marker_width + self.metrics.font_size * 0.3;
                 }
                 Decorator::BlockQuote => {
                     // adjust the offset of the child blocks, draw the block quote
