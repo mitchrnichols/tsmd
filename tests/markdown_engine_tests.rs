@@ -17,11 +17,7 @@ fn parses_heading_and_paragraph_without_panic() -> Result<()> {
     let state = doc.layout(&mut font_system);
 
     // Expect at least two blocks: one for the heading, one for the paragraph
-    assert!(
-        state.blocks.len() >= 2,
-        "expected at least 2 blocks, got {}",
-        state.blocks.len()
-    );
+    assert!(state.blocks.len() >= 2, "expected at least 2 blocks, got {}", state.blocks.len());
 
     Ok(())
 }
@@ -48,12 +44,8 @@ Paragraph with *emphasis*, **strong**, `code`, and a [link](https://example.com)
 }
 
 #[test]
-#[ignore = "table layout not yet implemented - pipe_table_cell has no parent block"]
 fn tables_and_inline_cells_do_not_break_inline_parsing() -> Result<()> {
     // Exercises the branch that treats `pipe_table_cell` like `inline`
-    // NOTE: Currently panics because the library doesn't create BlockLayout nodes
-    // for table structures (pipe_table, pipe_table_row), so curr_blk_id is None
-    // when handling pipe_table_cell inline content.
     let md = r#"
 | H1 | H2 |
 |----|----|
@@ -64,6 +56,63 @@ fn tables_and_inline_cells_do_not_break_inline_parsing() -> Result<()> {
     let mut font_system = FontSystem::new();
     let state = doc.layout(&mut font_system);
     assert!(!state.blocks.is_empty());
+    Ok(())
+}
+
+#[test]
+fn table_creates_correct_block_structure() -> Result<()> {
+    use tsmd::Decorator;
+
+    let md = r#"| H1 | H2 | H3 |
+|----|----|-----|
+| A  | B  | C   |
+| D  | E  | F   |"#;
+
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Find the table block
+    let table_block = state.blocks.iter().find(|b| matches!(b.decorator, Some(Decorator::Table { .. })));
+    assert!(table_block.is_some(), "expected to find a Table block");
+
+    let table = table_block.unwrap();
+    if let Some(Decorator::Table { col_count }) = &table.decorator {
+        assert_eq!(*col_count, 3, "expected 3 columns");
+    }
+
+    // The table should have 3 rows (header + 2 data rows, delimiter row is skipped)
+    assert_eq!(table.child_ids.len(), 3, "expected 3 rows (header + 2 data)");
+
+    // Check that the first row is marked as header
+    let first_row = &state.blocks[table.child_ids[0]];
+    if let Some(Decorator::TableRow { is_header }) = &first_row.decorator {
+        assert!(*is_header, "first row should be marked as header");
+    } else {
+        panic!("first row should have TableRow decorator");
+    }
+
+    // Check that the second row is not a header
+    let second_row = &state.blocks[table.child_ids[1]];
+    if let Some(Decorator::TableRow { is_header }) = &second_row.decorator {
+        assert!(!*is_header, "second row should not be marked as header");
+    }
+
+    // Each row should have 3 cells
+    for row_id in &table.child_ids {
+        let row = &state.blocks[*row_id];
+        assert_eq!(row.child_ids.len(), 3, "each row should have 3 cells");
+
+        // Each cell should have a buffer
+        for (col_idx, cell_id) in row.child_ids.iter().enumerate() {
+            let cell = &state.blocks[*cell_id];
+            assert!(cell.buffer_id.is_some(), "cell should have a buffer");
+            if let Some(Decorator::TableCell { col_index }) = &cell.decorator {
+                assert_eq!(*col_index, col_idx, "cell column index should match position");
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -104,17 +153,11 @@ fn heading_line_height_is_larger_than_paragraph() -> Result<()> {
     let para_buffer_id = state.blocks[1].buffer_id.expect("paragraph should have a buffer");
 
     // Get the line height from the first layout run of each buffer
-    let heading_line_height = state.buffers[heading_buffer_id]
-        .layout_runs()
-        .next()
-        .expect("heading should have layout runs")
-        .line_height;
+    let heading_line_height =
+        state.buffers[heading_buffer_id].layout_runs().next().expect("heading should have layout runs").line_height;
 
-    let para_line_height = state.buffers[para_buffer_id]
-        .layout_runs()
-        .next()
-        .expect("paragraph should have layout runs")
-        .line_height;
+    let para_line_height =
+        state.buffers[para_buffer_id].layout_runs().next().expect("paragraph should have layout runs").line_height;
 
     assert!(
         heading_line_height > para_line_height,
@@ -136,12 +179,7 @@ fn blockquote_removes_continuation_markers() -> Result<()> {
     // Check that the buffer text doesn't contain ">" (the continuation marker should be stripped)
     for (i, buf) in state.buffers.iter().enumerate() {
         for run in buf.layout_runs() {
-            assert!(
-                !run.text.contains(">"),
-                "Buffer {} contains '>' character: {:?}",
-                i,
-                run.text
-            );
+            assert!(!run.text.contains(">"), "Buffer {} contains '>' character: {:?}", i, run.text);
         }
     }
 

@@ -280,6 +280,11 @@ Another paragraph.
 
 1. Numbered item
 2. Another numbered item
+
+| Header 1 | Header 2 | Header 3 |
+|----------|----------|----------|
+| Cell A   | Cell B   | Cell C   |
+| Cell D   | Cell *E* | Cell F   |
 "#;
 
     let mut app = App::new(md)?;

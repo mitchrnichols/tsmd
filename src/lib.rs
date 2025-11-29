@@ -27,6 +27,9 @@ pub enum Decorator {
     Bullet,
     NumberedItem(usize), // buffer_id for the shaped marker text
     BlockQuote,
+    Table { col_count: usize },
+    TableRow { is_header: bool },
+    TableCell { col_index: usize },
 }
 
 pub struct BlockLayout {
@@ -381,7 +384,7 @@ impl DocumentState {
                         }
                         curr_blk_id = Some(next_blk_id);
                     }
-                    "inline" | "pipe_table_cell" => {
+                    "inline" => {
                         inline_tree_ranges.push((attr_stack.clone(), node.range().clone()));
                         let buffer_id = inline_tree_ranges.len() - 1;
                         if blocks[curr_blk_id.expect("current block is none!")].buffer_id.replace(buffer_id).is_some() {
@@ -418,6 +421,101 @@ impl DocumentState {
                             marker_texts.push((id, number_text));
                         }
                     }
+                    "pipe_table" => {
+                        // Count columns by looking at the first row's cells
+                        let col_count = {
+                            let mut count = 0;
+                            let mut child_cursor = node.walk();
+                            if child_cursor.goto_first_child() {
+                                // First child should be pipe_table_header
+                                let first_child_kind = child_cursor.node().kind();
+                                if first_child_kind == "pipe_table_row" || first_child_kind == "pipe_table_header" {
+                                    if child_cursor.goto_first_child() {
+                                        loop {
+                                            if child_cursor.node().kind() == "pipe_table_cell" {
+                                                count += 1;
+                                            }
+                                            if !child_cursor.goto_next_sibling() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            count
+                        };
+                        blocks.push(BlockLayout {
+                            decorator: Some(Decorator::Table { col_count }),
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+                    }
+                    "pipe_table_header" => {
+                        // Header row - create with is_header=true
+                        blocks.push(BlockLayout {
+                            decorator: Some(Decorator::TableRow { is_header: true }),
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+                    }
+                    "pipe_table_delimiter_row" => {
+                        // Skip delimiter rows entirely - don't create a block
+                    }
+                    "pipe_table_row" => {
+                        // Data rows - create with is_header=false
+                        blocks.push(BlockLayout {
+                            decorator: Some(Decorator::TableRow { is_header: false }),
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+                    }
+                    "pipe_table_cell" => {
+                        // Get column index based on position in row
+                        let col_index = if let Some(row_id) = curr_blk_id { blocks[row_id].child_ids.len() } else { 0 };
+
+                        blocks.push(BlockLayout {
+                            decorator: Some(Decorator::TableCell { col_index }),
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+
+                        // Now handle the inline content for this cell
+                        inline_tree_ranges.push((attr_stack.clone(), node.range().clone()));
+                        let buffer_id = inline_tree_ranges.len() - 1;
+                        blocks[next_blk_id].buffer_id = Some(buffer_id);
+                    }
                     _ => {}
                 };
 
@@ -434,6 +532,25 @@ impl DocumentState {
                     }
                     "list_item" | "paragraph" | "block_quote" => {
                         curr_blk_id = blocks[curr_blk_id.expect("current block is none!")].parent_id
+                    }
+                    "pipe_table" => {
+                        curr_blk_id = blocks[curr_blk_id.expect("current block is none!")].parent_id;
+                    }
+                    "pipe_table_header" | "pipe_table_row" => {
+                        // Pop back to the table
+                        if let Some(id) = curr_blk_id {
+                            if matches!(blocks[id].decorator, Some(Decorator::TableRow { .. })) {
+                                curr_blk_id = blocks[id].parent_id;
+                            }
+                        }
+                    }
+                    "pipe_table_cell" => {
+                        // Pop back to the row
+                        if let Some(id) = curr_blk_id {
+                            if matches!(blocks[id].decorator, Some(Decorator::TableCell { .. })) {
+                                curr_blk_id = blocks[id].parent_id;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -526,6 +643,16 @@ impl LayoutState {
                     // later when we know the actual height of the block
                     x_offset = x_offset + self.metrics.line_height / 3.0;
                 }
+                Decorator::Table { col_count } => {
+                    // Table just acts as a container - rows handle the layout
+                    // We'll draw borders after all content is rendered
+                }
+                Decorator::TableRow { is_header: _ } => {
+                    // Row will be handled specially below to arrange cells horizontally
+                }
+                Decorator::TableCell { col_index: _ } => {
+                    // Cell drawing is handled in the row's special loop
+                }
             }
         }
         if let Some(bid) = block.buffer_id {
@@ -541,9 +668,121 @@ impl LayoutState {
             y_offset += buffer_height;
         }
 
-        for cid in &block.child_ids {
-            let child = &self.blocks[*cid];
-            (x_offset, y_offset) = self.draw_block(f, &child, y_offset, x_offset);
+        // Handle tables specially - calculate column widths across all rows first
+        if let Some(Decorator::Table { col_count }) = block.decorator {
+            let cell_padding = 5.0;
+            let min_cell_width = 20.0;
+
+            // Calculate column widths by examining all cells across all rows
+            let mut col_widths: Vec<f32> = vec![min_cell_width; col_count];
+            for row_id in &block.child_ids {
+                let row = &self.blocks[*row_id];
+                for (col_idx, cell_id) in row.child_ids.iter().enumerate() {
+                    if col_idx >= col_count {
+                        break;
+                    }
+                    let cell = &self.blocks[*cell_id];
+                    if let Some(bid) = cell.buffer_id {
+                        let buffer = &self.buffers[bid];
+                        let mut cell_width = 0.0f32;
+                        for lrun in buffer.layout_runs() {
+                            for g in lrun.glyphs.iter() {
+                                cell_width = cell_width.max(g.x + g.w);
+                            }
+                        }
+                        // Add padding to the content width
+                        col_widths[col_idx] = col_widths[col_idx].max(cell_width + cell_padding * 2.0);
+                    }
+                }
+            }
+
+            let border_color = Color::rgba(180, 180, 180, 255);
+            let border_width = 1.0;
+            let table_width: f32 = col_widths.iter().sum();
+
+            // Draw each row
+            for row_id in &block.child_ids {
+                let row = &self.blocks[*row_id];
+                let row_y = y_offset;
+
+                // Calculate row height
+                let mut row_height = self.metrics.line_height;
+                for cell_id in &row.child_ids {
+                    let cell = &self.blocks[*cell_id];
+                    if let Some(bid) = cell.buffer_id {
+                        let buffer = &self.buffers[bid];
+                        let mut buffer_height = 0.0;
+                        for lrun in buffer.layout_runs() {
+                            buffer_height += lrun.line_height;
+                        }
+                        row_height = row_height.max(buffer_height);
+                    }
+                }
+
+                // Draw cells
+                let mut cell_x = x_offset;
+                for (col_idx, cell_id) in row.child_ids.iter().enumerate() {
+                    if col_idx >= col_count {
+                        break;
+                    }
+                    let cell = &self.blocks[*cell_id];
+                    if let Some(bid) = cell.buffer_id {
+                        let buffer = &self.buffers[bid];
+                        for lrun in buffer.layout_runs() {
+                            let glyph_runs = GlyphRun::from_layout_run(&lrun, row_y, cell_x + cell_padding);
+                            for grun in glyph_runs {
+                                f(DrawCmd::GlyphRun(grun));
+                            }
+                        }
+                    }
+                    cell_x += col_widths[col_idx];
+                }
+
+                // Draw horizontal line at top of row
+                f(DrawCmd::Line {
+                    x_start: x_offset,
+                    y_start: row_y,
+                    x_end: x_offset + table_width,
+                    y_end: row_y,
+                    width: border_width,
+                    color: border_color,
+                });
+
+                // Draw vertical lines for each column
+                let mut line_x = x_offset;
+                for col_idx in 0..=col_count {
+                    f(DrawCmd::Line {
+                        x_start: line_x,
+                        y_start: row_y,
+                        x_end: line_x,
+                        y_end: row_y + row_height,
+                        width: border_width,
+                        color: border_color,
+                    });
+                    if col_idx < col_count {
+                        line_x += col_widths[col_idx];
+                    }
+                }
+
+                y_offset += row_height;
+            }
+
+            // Draw bottom border of table
+            f(DrawCmd::Line {
+                x_start: x_offset,
+                y_start: y_offset,
+                x_end: x_offset + table_width,
+                y_end: y_offset,
+                width: border_width,
+                color: border_color,
+            });
+        } else if matches!(block.decorator, Some(Decorator::TableRow { .. })) {
+            // Table rows are handled by the parent Table block, skip here
+        } else {
+            for cid in &block.child_ids {
+                let child = &self.blocks[*cid];
+                (x_offset, y_offset) = self.draw_block(f, &child, y_offset, x_offset);
+            }
         }
 
         if let Some(decorator) = &block.decorator {

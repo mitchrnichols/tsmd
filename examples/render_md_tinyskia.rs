@@ -94,12 +94,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(
-        &mut self,
-        elwt: &ActiveEventLoop,
-        window_id: winit::window::WindowId,
-        event: WindowEvent,
-    ) {
+    fn window_event(&mut self, elwt: &ActiveEventLoop, window_id: winit::window::WindowId, event: WindowEvent) {
         let Some(window) = &self.window else {
             return;
         };
@@ -120,16 +115,11 @@ impl ApplicationHandler for App {
                 let (width, height) = (size.width.max(1), size.height.max(1));
 
                 surface
-                    .resize(
-                        NonZeroU32::new(width).unwrap(),
-                        NonZeroU32::new(height).unwrap(),
-                    )
+                    .resize(NonZeroU32::new(width).unwrap(), NonZeroU32::new(height).unwrap())
                     .expect("surface resize");
 
                 let mut sbuf = surface.buffer_mut().expect("surface buffer");
-                let bytes = unsafe {
-                    slice::from_raw_parts_mut(sbuf.as_mut_ptr() as *mut u8, sbuf.len() * 4)
-                };
+                let bytes = unsafe { slice::from_raw_parts_mut(sbuf.as_mut_ptr() as *mut u8, sbuf.len() * 4) };
                 let mut pixmap = PixmapMut::from_bytes(bytes, width, height).unwrap();
                 pixmap.fill(self.bg_color);
 
@@ -137,24 +127,17 @@ impl ApplicationHandler for App {
                 let origin_x: i32 = PADDING;
                 let mut origin_y: f32 = PADDING as f32;
 
-                let mut paint = Paint {
-                    anti_alias: false,
-                    ..Default::default()
-                };
+                let mut paint = Paint { anti_alias: false, ..Default::default() };
 
                 // ⬇️ Do NOT capture origin_x/origin_y; take them as parameters instead.
-                let mut draw_rect =
-                    |base_x: i32, base_y: f32, x: i32, y: i32, w: u32, h: u32, color: Color| {
-                        paint.set_color_rgba8(color.b(), color.g(), color.r(), color.a());
-                        if let Some(r) = Rect::from_xywh(
-                            (base_x + x) as f32,
-                            (base_y as i32 + y) as f32,
-                            w as f32,
-                            h as f32,
-                        ) {
-                            pixmap.fill_rect(r, &paint, Transform::identity(), None);
-                        }
-                    };
+                let mut draw_rect = |base_x: i32, base_y: f32, x: i32, y: i32, w: u32, h: u32, color: Color| {
+                    paint.set_color_rgba8(color.b(), color.g(), color.r(), color.a());
+                    if let Some(r) =
+                        Rect::from_xywh((base_x + x) as f32, (base_y as i32 + y) as f32, w as f32, h as f32)
+                    {
+                        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+                    }
+                };
 
                 // ---------- 2) Draw MARKDOWN blocks ----------
                 let mut cache = SwashCache::new();
@@ -163,26 +146,18 @@ impl ApplicationHandler for App {
                     if let Some(buffer_id) = blk.buffer_id {
                         let buf = &mut layout.buffers[buffer_id];
                         buf.set_size(&mut self.font_system, Some(layout_width), None);
-                        buf.draw(
-                            &mut self.font_system,
-                            &mut cache,
-                            self.plain_color,
-                            |x, y, w, h, c| draw_rect(origin_x, origin_y, x, y, w, h, c),
-                        );
-                        origin_y +=
-                            buffer_height(buf, &mut self.font_system) + LINE_SPACING;
+                        buf.draw(&mut self.font_system, &mut cache, self.plain_color, |x, y, w, h, c| {
+                            draw_rect(origin_x, origin_y, x, y, w, h, c)
+                        });
+                        origin_y += buffer_height(buf, &mut self.font_system) + LINE_SPACING;
                     }
                 }
 
                 // ---------- 1) Draw PLAIN TEXT ----------
-                self.plain
-                    .set_size(&mut self.font_system, Some(layout_width), None);
-                self.plain.draw(
-                    &mut self.font_system,
-                    &mut cache,
-                    self.md_color,
-                    |x, y, w, h, c| draw_rect(origin_x, origin_y, x, y, w, h, c),
-                );
+                self.plain.set_size(&mut self.font_system, Some(layout_width), None);
+                self.plain.draw(&mut self.font_system, &mut cache, self.md_color, |x, y, w, h, c| {
+                    draw_rect(origin_x, origin_y, x, y, w, h, c)
+                });
                 sbuf.present().expect("present");
             }
             _ => {}
