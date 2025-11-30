@@ -213,18 +213,20 @@ impl DocumentState {
                 trace!("visiting inline node: {:?}, entering={}", node, entering);
                 if entering {
                     match node.kind() {
-                        "emphasis" => {
+                        "emphasis" | "strong_emphasis" => {
+                            let is_strong = node.kind() == "strong_emphasis";
+                            let delim_len = if is_strong { 2 } else { 1 };
                             let curr_attrs = attr_stack.last().unwrap().clone();
                             let span_stop = node.range().start_byte;
                             let slice = self.source.byte_slice(span_start..span_stop);
                             spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
-                            let new_attrs = attr_stack
-                                .last()
-                                .expect("attr stack is empty!")
-                                .clone()
-                                .style(cosmic_text::Style::Italic);
+                            let new_attrs = if is_strong {
+                                attr_stack.last().unwrap().clone().weight(cosmic_text::Weight::BOLD)
+                            } else {
+                                attr_stack.last().unwrap().clone().style(cosmic_text::Style::Italic)
+                            };
                             attr_stack.push(new_attrs);
-                            span_start = node.range().start_byte + 1; // +1 to skip emphasis delimiter
+                            span_start = node.range().start_byte + delim_len;
                         }
                         ">" => {
                             // Block quote continuation marker - output text before it, then skip it and any following space
@@ -255,21 +257,25 @@ impl DocumentState {
                         entering = false;
                     }
                 } else {
+                    let mut terminate_node_at_offset = |offset: usize, pop: bool| {
+                        let curr_attrs = attr_stack.last().unwrap().clone();
+                        let span_stop = node.range().end_byte - offset;
+                        let slice = self.source.byte_slice(span_start..span_stop);
+                        spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
+                        if pop {
+                            attr_stack.pop();
+                        }
+                        node.range().end_byte
+                    };
                     match node.kind() {
+                        "strong_emphasis" => {
+                            span_start = terminate_node_at_offset(2, true);
+                        }
                         "emphasis" => {
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().end_byte - 1; // -1 to skip emphasis delimiter
-                            let slice = self.source.byte_slice(span_start..span_stop);
-                            spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
-                            let _ = attr_stack.pop();
-                            span_start = node.range().end_byte;
+                            span_start = terminate_node_at_offset(1, true);
                         }
                         "inline" => {
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().end_byte;
-                            let slice = self.source.byte_slice(span_start..span_stop);
-                            spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
-                            span_start = span_stop;
+                            span_start = terminate_node_at_offset(0, false);
                         }
                         _ => {}
                     }

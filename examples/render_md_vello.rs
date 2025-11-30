@@ -274,6 +274,7 @@ Some *italic* text and a regular paragraph that should wrap when the window is n
 Another paragraph.
 - First item
 - Second item with *emphasis*
+- Third item with **strong emphasis**
 
 > This is a blockquote
 > with multiple lines
