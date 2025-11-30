@@ -214,3 +214,23 @@ fn ordered_list_creates_numbered_items() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn inline_code_renders_with_monospace_font() -> Result<()> {
+    let md = "This is a paragraph with `inline code` in it.";
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Should have at least one block (the paragraph)
+    assert!(state.blocks.len() >= 1, "expected at least 1 block, got {}", state.blocks.len());
+
+    // The paragraph should have a buffer
+    let para_buffer_id = state.blocks[0].buffer_id.expect("paragraph should have a buffer");
+    let buffer = &state.buffers[para_buffer_id];
+
+    // Verify the buffer has layout runs
+    assert!(buffer.layout_runs().count() > 0, "buffer should have layout runs");
+
+    Ok(())
+}

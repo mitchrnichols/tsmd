@@ -176,10 +176,10 @@ fn main() -> Result<()> {
     env_logger::init();
 
     let md = r#"# Heading One
-Some *italic* text and a regular paragraph that should wrap when the window is narrow.
+Some *italic* text and `inline code` in a regular paragraph that should wrap when the window is narrow.
 ## Heading Two
-Another paragraph.
-- First item
+Another paragraph with `code` elements.
+- First item with `code()`
 - Second item with *emphasis*
 "#;
 

@@ -30,10 +30,10 @@ This document outlines the roadmap to bring tsmd to production-ready quality.
 **Inline Elements:**
 - Emphasis (*italic*)
 - Strong emphasis (**bold**)
+- Inline code
 
 ### Critical Gaps
 
-- Inline code (`code`)
 - Code blocks (fenced and indented)
 - Links and images
 - Horizontal rules

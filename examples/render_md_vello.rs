@@ -269,22 +269,22 @@ fn main() -> Result<()> {
     env_logger::init();
 
     let md = r#"# Heading One
-Some *italic* text and a regular paragraph that should wrap when the window is narrow.
+Some *italic* text and a regular paragraph with `inline code` that should wrap when the window is narrow.
 ## Heading Two
-Another paragraph.
+Another paragraph with `code` and more text.
 - First item
 - Second item with *emphasis*
-- Third item with **strong emphasis**
+- Third item with **strong emphasis** and `code()`
 
-> This is a blockquote
+> This is a blockquote with `code`
 > with multiple lines
 
-1. Numbered item
+1. Numbered item with `variable = 42`
 2. Another numbered item
 
 | Header 1 | Header 2 | Header 3 |
 |----------|----------|----------|
-| Cell A   | Cell B   | Cell C   |
+| Cell A   | `code`   | Cell C   |
 | Cell D   | Cell *E* | Cell F   |
 "#;
 

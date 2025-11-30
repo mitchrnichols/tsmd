@@ -228,6 +228,15 @@ impl DocumentState {
                             attr_stack.push(new_attrs);
                             span_start = node.range().start_byte + delim_len;
                         }
+                        "code_span" => {
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().start_byte;
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
+                            let new_attrs = attr_stack.last().unwrap().clone().family(cosmic_text::Family::Monospace);
+                            attr_stack.push(new_attrs);
+                            span_start = node.range().start_byte + 1; // Skip opening backtick
+                        }
                         ">" => {
                             // Block quote continuation marker - output text before it, then skip it and any following space
                             let curr_attrs = attr_stack.last().unwrap().clone();
@@ -273,6 +282,9 @@ impl DocumentState {
                         }
                         "emphasis" => {
                             span_start = terminate_node_at_offset(1, true);
+                        }
+                        "code_span" => {
+                            span_start = terminate_node_at_offset(1, true); // Skip closing backtick
                         }
                         "inline" => {
                             span_start = terminate_node_at_offset(0, false);
