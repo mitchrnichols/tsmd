@@ -27,6 +27,7 @@ pub enum Decorator {
     Bullet,
     NumberedItem(usize), // buffer_id for the shaped marker text
     BlockQuote,
+    CodeBlock,
     Table { col_count: usize },
     TableRow { is_header: bool },
     TableCell { col_index: usize },
@@ -50,6 +51,7 @@ pub struct LayoutState {
     pub blocks: Vec<BlockLayout>,
     pub buffers: Vec<Buffer>,
     pub metrics: Metrics,
+    pub code_spans: Vec<Vec<(usize, usize)>>, // Byte ranges of code spans for each buffer
 }
 
 #[derive(Debug)]
@@ -113,6 +115,7 @@ pub enum DrawCmd {
     GlyphRun(GlyphRun),
     FillCircle { x: f32, y: f32, r: f32, color: Color },
     Line { x_start: f32, y_start: f32, x_end: f32, y_end: f32, width: f32, color: Color },
+    FillRect { x: f32, y: f32, width: f32, height: f32, color: Color },
 }
 
 impl DocumentState {
@@ -197,13 +200,53 @@ impl DocumentState {
             .expect("failed to extract atx heading level")
     }
 
-    fn layout_inline_node(&mut self, attrs: &AttrStack, range: &Range, font_system: &mut FontSystem) -> Buffer {
+    // Extract code content from a fenced_code_block node
+    fn extract_fenced_code_content(&self, cursor: &mut TreeCursor) -> String {
+        cursor.goto_first_child();
+        let mut content = String::new();
+        loop {
+            let node = cursor.node();
+            if node.kind() == "code_fence_content" {
+                let range = node.range();
+                let text = self.source.byte_slice(range.start_byte..range.end_byte);
+                content = text.as_str().unwrap_or("").to_string();
+                break;
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+        cursor.goto_parent();
+        content
+    }
+
+    // Extract code content from an indented_code_block node
+    fn extract_indented_code_content(&self, cursor: &mut TreeCursor) -> String {
+        let range = cursor.node().range();
+        let text = self.source.byte_slice(range.start_byte..range.end_byte);
+        // Remove the 4-space indentation from each line
+        text.as_str()
+            .unwrap_or("")
+            .lines()
+            .map(|line| if line.len() >= 4 && line.chars().take(4).all(|c| c == ' ') { &line[4..] } else { line })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn layout_inline_node(
+        &mut self,
+        attrs: &AttrStack,
+        range: &Range,
+        font_system: &mut FontSystem,
+    ) -> (Buffer, Vec<(usize, usize)>) {
         trace!("laying out slice: {:?}", self.source.byte_slice(range.start_byte..range.end_byte).as_str());
         let mut attr_stack = attrs.clone();
         let inline_roots = self.inline_trees_in_range(range);
         let mut spans: Vec<(&str, Attrs)> = Vec::new();
         let default_attrs = attr_stack.last().unwrap().clone();
-        let mut layout_inline = |tree: &Tree| {
+        let mut code_span_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut buffer_byte_offset = 0usize; // Track current position in the buffer being built
+        let mut layout_inline = |tree: &Tree, code_ranges: &mut Vec<(usize, usize)>, buffer_offset: &mut usize| {
             trace!("laying out inline tree");
             let mut entering = true;
             let mut cursor = tree.walk();
@@ -219,7 +262,10 @@ impl DocumentState {
                             let curr_attrs = attr_stack.last().unwrap().clone();
                             let span_stop = node.range().start_byte;
                             let slice = self.source.byte_slice(span_start..span_stop);
-                            spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
+                            for chunk in slice.chunks() {
+                                *buffer_offset += chunk.len();
+                                spans.push((chunk, curr_attrs.clone()));
+                            }
                             let new_attrs = if is_strong {
                                 attr_stack.last().unwrap().clone().weight(cosmic_text::Weight::BOLD)
                             } else {
@@ -232,10 +278,20 @@ impl DocumentState {
                             let curr_attrs = attr_stack.last().unwrap().clone();
                             let span_stop = node.range().start_byte;
                             let slice = self.source.byte_slice(span_start..span_stop);
-                            spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
+                            for chunk in slice.chunks() {
+                                *buffer_offset += chunk.len();
+                                spans.push((chunk, curr_attrs.clone()));
+                            }
                             let new_attrs = attr_stack.last().unwrap().clone().family(cosmic_text::Family::Monospace);
                             attr_stack.push(new_attrs);
-                            span_start = node.range().start_byte + 1; // Skip opening backtick
+                            let code_start_source = node.range().start_byte + 1; // Skip opening backtick
+                            let code_end_source = node.range().end_byte - 1; // Skip closing backtick
+                            // Record the buffer position where this code span will start
+                            let code_start_buffer = *buffer_offset;
+                            let code_length = code_end_source - code_start_source;
+                            let code_end_buffer = code_start_buffer + code_length;
+                            code_ranges.push((code_start_buffer, code_end_buffer));
+                            span_start = code_start_source;
                         }
                         ">" => {
                             // Block quote continuation marker - output text before it, then skip it and any following space
@@ -243,7 +299,10 @@ impl DocumentState {
                             let span_stop = node.range().start_byte;
                             if span_stop > span_start {
                                 let slice = self.source.byte_slice(span_start..span_stop);
-                                spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
+                                for chunk in slice.chunks() {
+                                    *buffer_offset += chunk.len();
+                                    spans.push((chunk, curr_attrs.clone()));
+                                }
                             }
                             // Skip the ">" and any following whitespace (typically "> ")
                             let mut skip_end = node.range().end_byte;
@@ -270,7 +329,10 @@ impl DocumentState {
                         let curr_attrs = attr_stack.last().unwrap().clone();
                         let span_stop = node.range().end_byte - offset;
                         let slice = self.source.byte_slice(span_start..span_stop);
-                        spans.extend(slice.chunks().map(move |chunk| (chunk, curr_attrs.clone())));
+                        for chunk in slice.chunks() {
+                            *buffer_offset += chunk.len();
+                            spans.push((chunk, curr_attrs.clone()));
+                        }
                         if pop {
                             attr_stack.pop();
                         }
@@ -304,11 +366,11 @@ impl DocumentState {
             }
         };
 
-        inline_roots.iter().for_each(|tree| layout_inline(tree));
+        inline_roots.iter().for_each(|tree| layout_inline(tree, &mut code_span_ranges, &mut buffer_byte_offset));
         let mut buffer = Buffer::new(font_system, self.base_metrics);
         buffer.set_rich_text(font_system, spans, &default_attrs, cosmic_text::Shaping::Advanced, None);
         buffer.shape_until_scroll(font_system, false);
-        buffer
+        (buffer, code_span_ranges)
     }
 
     fn inline_trees_in_range(&self, range: &Range) -> Vec<&Tree> {
@@ -338,6 +400,7 @@ impl DocumentState {
         attr_stack.push(Attrs::new().metrics(self.base_metrics));
         let mut inline_tree_ranges: Vec<(AttrStack, Range)> = Vec::new();
         let mut marker_texts: Vec<(usize, String)> = Vec::new(); // (block_id, marker_text)
+        let mut code_blocks: Vec<(usize, String)> = Vec::new(); // (block_id, code_content)
         let mut cursor = self.blk_tree.walk();
         let mut entering = true;
         let mut roots = Vec::new();
@@ -380,6 +443,40 @@ impl DocumentState {
                             buffer_id: None,
                         });
                         let next_blk_id = blocks.len() - 1;
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+                    }
+                    "fenced_code_block" => {
+                        let code_content = self.extract_fenced_code_content(&mut cursor);
+                        blocks.push(BlockLayout {
+                            decorator: Some(Decorator::CodeBlock),
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        code_blocks.push((next_blk_id, code_content));
+                        if let Some(id) = curr_blk_id {
+                            blocks[id].child_ids.push(next_blk_id);
+                        } else {
+                            roots.push(next_blk_id);
+                        }
+                        curr_blk_id = Some(next_blk_id);
+                    }
+                    "indented_code_block" => {
+                        let code_content = self.extract_indented_code_content(&mut cursor);
+                        blocks.push(BlockLayout {
+                            decorator: Some(Decorator::CodeBlock),
+                            parent_id: curr_blk_id,
+                            child_ids: Vec::new(),
+                            buffer_id: None,
+                        });
+                        let next_blk_id = blocks.len() - 1;
+                        code_blocks.push((next_blk_id, code_content));
                         if let Some(id) = curr_blk_id {
                             blocks[id].child_ids.push(next_blk_id);
                         } else {
@@ -548,7 +645,7 @@ impl DocumentState {
                         let _ = attr_stack.pop();
                         curr_blk_id = blocks[curr_blk_id.expect("current block id is none!")].parent_id;
                     }
-                    "list_item" | "paragraph" | "block_quote" => {
+                    "list_item" | "paragraph" | "block_quote" | "fenced_code_block" | "indented_code_block" => {
                         curr_blk_id = blocks[curr_blk_id.expect("current block is none!")].parent_id
                     }
                     "pipe_table" => {
@@ -587,10 +684,13 @@ impl DocumentState {
         drop(cursor);
 
         // Create inline buffers first (keeps existing buffer_id references valid)
-        let mut buffers: Vec<Buffer> = inline_tree_ranges
-            .iter()
-            .map(|(attr_stack, range)| self.layout_inline_node(attr_stack, range, font_system))
-            .collect();
+        let mut buffers: Vec<Buffer> = Vec::new();
+        let mut code_spans: Vec<Vec<(usize, usize)>> = Vec::new();
+        for (attr_stack, range) in &inline_tree_ranges {
+            let (buffer, spans) = self.layout_inline_node(attr_stack, range, font_system);
+            buffers.push(buffer);
+            code_spans.push(spans);
+        }
 
         // Create marker buffers and update decorators with buffer IDs
         for (block_id, marker_text) in marker_texts {
@@ -599,10 +699,23 @@ impl DocumentState {
             buffer.shape_until_scroll(font_system, false);
             let buffer_id = buffers.len();
             buffers.push(buffer);
+            code_spans.push(Vec::new()); // No code spans in marker buffers
             blocks[block_id].decorator = Some(Decorator::NumberedItem(buffer_id));
         }
 
-        LayoutState { roots, blocks, buffers, metrics: self.base_metrics }
+        // Create code block buffers and update blocks with buffer IDs
+        for (block_id, code_content) in code_blocks {
+            let attrs = Attrs::new().family(cosmic_text::Family::Monospace);
+            let mut buffer = Buffer::new(font_system, self.base_metrics);
+            buffer.set_text(font_system, &code_content, &attrs, cosmic_text::Shaping::Advanced);
+            buffer.shape_until_scroll(font_system, false);
+            let buffer_id = buffers.len();
+            buffers.push(buffer);
+            code_spans.push(Vec::new()); // No inline code spans in code block buffers
+            blocks[block_id].buffer_id = Some(buffer_id);
+        }
+
+        LayoutState { roots, blocks, buffers, metrics: self.base_metrics, code_spans }
     }
 }
 
@@ -661,6 +774,10 @@ impl LayoutState {
                     // later when we know the actual height of the block
                     x_offset = x_offset + self.metrics.line_height / 3.0;
                 }
+                Decorator::CodeBlock => {
+                    // Code blocks will be drawn with a background and padding
+                    // We'll handle this after we know the height
+                }
                 Decorator::Table { col_count } => {
                     // Table just acts as a container - rows handle the layout
                     // We'll draw borders after all content is rendered
@@ -676,7 +793,98 @@ impl LayoutState {
         if let Some(bid) = block.buffer_id {
             let buffer = &self.buffers[bid];
             let mut buffer_height = 0.0;
+
+            // For code blocks, add vertical spacing and draw background
+            if matches!(block.decorator, Some(Decorator::CodeBlock)) {
+                let padding = self.metrics.font_size * 0.3;
+                let vertical_margin = self.metrics.line_height * 0.5;
+
+                // Add top margin + padding/2 to account for background extending above text
+                // This makes top and bottom spacing symmetric
+                y_offset += vertical_margin + padding / 2.0;
+
+                // Calculate total buffer height
+                let mut total_height = 0.0;
+                let mut max_width = 0.0f32;
+                for lrun in buffer.layout_runs() {
+                    total_height += lrun.line_height;
+                    for g in lrun.glyphs.iter() {
+                        max_width = max_width.max(g.x + g.w);
+                    }
+                }
+
+                // Draw background rectangle with symmetric padding
+                f(DrawCmd::FillRect {
+                    x: x_offset - padding,
+                    y: y_offset - padding / 2.0,
+                    width: max_width + padding * 2.0,
+                    height: total_height + padding,
+                    color: Color::rgba(240, 240, 240, 255),
+                });
+                // Note: Don't modify x_offset - background already has symmetric horizontal padding
+            }
+
+            // Check if this buffer has inline code spans
+            let has_code_spans = bid < self.code_spans.len() && !self.code_spans[bid].is_empty();
+
             for lrun in buffer.layout_runs() {
+                // Draw backgrounds for inline code spans first
+                if has_code_spans {
+                    let code_padding = self.metrics.font_size * 0.15;
+                    let ranges = &self.code_spans[bid];
+
+                    // Group consecutive glyphs that are in code spans
+                    let mut i = 0;
+                    while i < lrun.glyphs.len() {
+                        let glyph = &lrun.glyphs[i];
+
+                        // Check if this glyph is in a code span
+                        let in_code_span =
+                            ranges.iter().any(|(start, end)| glyph.start >= *start && glyph.start < *end);
+
+                        if in_code_span {
+                            // Find the extent of consecutive code glyphs
+                            let mut min_x = glyph.x;
+                            let mut max_x = glyph.x + glyph.w;
+                            let mut j = i + 1;
+
+                            while j < lrun.glyphs.len() {
+                                let next_glyph = &lrun.glyphs[j];
+                                let next_in_code = ranges
+                                    .iter()
+                                    .any(|(start, end)| next_glyph.start >= *start && next_glyph.start < *end);
+
+                                if !next_in_code {
+                                    break;
+                                }
+
+                                min_x = min_x.min(next_glyph.x);
+                                max_x = max_x.max(next_glyph.x + next_glyph.w);
+                                j += 1;
+                            }
+
+                            // Draw background for this code span
+                            // Use the font's metrics for proper height
+                            // Fine-tuned for visual balance
+                            let ascent = self.metrics.font_size * 0.80;
+                            let descent = self.metrics.font_size * 0.20;
+                            let text_height = ascent + descent;
+
+                            f(DrawCmd::FillRect {
+                                x: x_offset + min_x - code_padding,
+                                y: y_offset + lrun.line_y - ascent - code_padding,
+                                width: max_x - min_x + code_padding * 2.0,
+                                height: text_height + code_padding * 2.0,
+                                color: Color::rgba(240, 240, 240, 255),
+                            });
+
+                            i = j; // Skip the glyphs we just processed
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+
                 buffer_height += lrun.line_height;
                 let glyph_runs = GlyphRun::from_layout_run(&lrun, y_offset, x_offset);
                 for grun in glyph_runs {
@@ -684,6 +892,15 @@ impl LayoutState {
                 }
             }
             y_offset += buffer_height;
+
+            // Add bottom margin for code blocks (no x_offset adjustment needed)
+            if matches!(block.decorator, Some(Decorator::CodeBlock)) {
+                let padding = self.metrics.font_size * 0.3;
+                let vertical_margin = self.metrics.line_height * 0.5;
+                // Add bottom padding (from background) and margin (matching top margin)
+                // The padding/2 accounts for the background extending below the text
+                y_offset += padding / 2.0 + vertical_margin;
+            }
         }
 
         // Handle tables specially - calculate column widths across all rows first

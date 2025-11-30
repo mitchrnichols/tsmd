@@ -119,6 +119,17 @@ impl App {
                     let color = to_vello_color(*color);
                     self.scene.stroke(&stroke, Affine::IDENTITY, color, None, &line);
                 }
+                DrawCmd::FillRect { x, y, width, height, color } => {
+                    use vello::kurbo::Rect;
+                    let rect = Rect::new(
+                        (*x + ox) as f64 * scale as f64,
+                        (*y + oy) as f64 * scale as f64,
+                        (*x + ox + *width) as f64 * scale as f64,
+                        (*y + oy + *height) as f64 * scale as f64,
+                    );
+                    let color = to_vello_color(*color);
+                    self.scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect);
+                }
             }
         });
     }
@@ -270,6 +281,24 @@ fn main() -> Result<()> {
 
     let md = r#"# Heading One
 Some *italic* text and a regular paragraph with `inline code` that should wrap when the window is narrow.
+
+## Code Examples
+
+Here's a fenced code block:
+
+```rust
+fn main() {
+    println!("Hello, world!");
+    let x = 42;
+}
+```
+
+And here's an indented code block:
+
+    fn test() {
+        return true;
+    }
+
 ## Heading Two
 Another paragraph with `code` and more text.
 - First item

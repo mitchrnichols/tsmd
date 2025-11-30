@@ -26,6 +26,7 @@ This document outlines the roadmap to bring tsmd to production-ready quality.
 - Unordered lists (bullet points)
 - Ordered lists (numbered)
 - Pipe tables (GFM) with dynamic column widths
+- Code blocks
 
 **Inline Elements:**
 - Emphasis (*italic*)
@@ -34,7 +35,6 @@ This document outlines the roadmap to bring tsmd to production-ready quality.
 
 ### Critical Gaps
 
-- Code blocks (fenced and indented)
 - Links and images
 - Horizontal rules
 - Strikethrough, task lists (GFM)

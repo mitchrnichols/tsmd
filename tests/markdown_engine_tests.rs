@@ -234,3 +234,67 @@ fn inline_code_renders_with_monospace_font() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn fenced_code_block_creates_code_block_with_monospace() -> Result<()> {
+    use tsmd::Decorator;
+
+    let md = r#"# Heading
+
+```rust
+fn main() {
+    println!("Hello");
+}
+```
+
+Paragraph after."#;
+
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Find the code block
+    let code_block = state.blocks.iter().find(|b| matches!(b.decorator, Some(Decorator::CodeBlock)));
+    assert!(code_block.is_some(), "expected to find a CodeBlock decorator");
+
+    // Verify the code block has a buffer
+    let code_block = code_block.unwrap();
+    assert!(code_block.buffer_id.is_some(), "code block should have a buffer");
+
+    // Verify the buffer has content
+    let buffer = &state.buffers[code_block.buffer_id.unwrap()];
+    assert!(buffer.layout_runs().count() > 0, "code block buffer should have layout runs");
+
+    Ok(())
+}
+
+#[test]
+fn indented_code_block_creates_code_block() -> Result<()> {
+    use tsmd::Decorator;
+
+    let md = r#"# Heading
+
+    fn test() {
+        return true;
+    }
+
+Paragraph after."#;
+
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Find the code block
+    let code_block = state.blocks.iter().find(|b| matches!(b.decorator, Some(Decorator::CodeBlock)));
+    assert!(code_block.is_some(), "expected to find a CodeBlock decorator");
+
+    // Verify the code block has a buffer
+    let code_block = code_block.unwrap();
+    assert!(code_block.buffer_id.is_some(), "code block should have a buffer");
+
+    // Verify the buffer has content
+    let buffer = &state.buffers[code_block.buffer_id.unwrap()];
+    assert!(buffer.layout_runs().count() > 0, "code block buffer should have layout runs");
+
+    Ok(())
+}
