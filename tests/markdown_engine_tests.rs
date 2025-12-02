@@ -300,3 +300,114 @@ Paragraph after."#;
 
     Ok(())
 }
+#[test]
+fn links_are_parsed_and_styled() -> Result<()> {
+    use tsmd::Decorator;
+
+    let md = "This is a [link](https://example.com) in a paragraph.";
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Should have at least one block (the paragraph)
+    assert!(state.blocks.len() >= 1, "expected at least 1 block, got {}", state.blocks.len());
+
+    // Find the paragraph block with a Link decorator
+    let link_block = state.blocks.iter().find(|b| {
+        b.decorators.iter().any(|d| matches!(d, Decorator::Link(_, _, _)))
+    });
+    assert!(link_block.is_some(), "expected to find a Link decorator");
+
+    // Verify the link decorator contains the URL
+    let link_block = link_block.unwrap();
+    let link_decorator = link_block.decorators.iter().find_map(|d| {
+        if let Decorator::Link(start, end, url) = d {
+            Some((start, end, url))
+        } else {
+            None
+        }
+    });
+
+    assert!(link_decorator.is_some(), "expected to find a Link decorator");
+    let (start, end, url) = link_decorator.unwrap();
+    assert_eq!(url, "https://example.com", "expected URL to be 'https://example.com', got '{}'", url);
+    assert!(end > start, "expected link end to be greater than start");
+
+    Ok(())
+}
+
+#[test]
+fn multiple_links_in_paragraph() -> Result<()> {
+    use tsmd::Decorator;
+
+    let md = "Check [link1](https://example.com) and [link2](https://test.com) here.";
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Should have at least one block (the paragraph)
+    assert!(state.blocks.len() >= 1);
+
+    // Count Link decorators
+    let mut link_count = 0;
+    let mut urls = Vec::new();
+    for block in &state.blocks {
+        for decorator in &block.decorators {
+            if let Decorator::Link(_, _, url) = decorator {
+                link_count += 1;
+                urls.push(url.clone());
+            }
+        }
+    }
+
+    assert_eq!(link_count, 2, "expected 2 links, got {}", link_count);
+    assert!(urls.contains(&"https://example.com".to_string()), "expected to find example.com URL");
+    assert!(urls.contains(&"https://test.com".to_string()), "expected to find test.com URL");
+
+    Ok(())
+}
+
+#[test]
+fn links_with_emphasis() -> Result<()> {
+    let md = "This is a [*emphasized link*](https://example.com) test.";
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Should parse without panicking
+    assert!(state.blocks.len() >= 1);
+
+    Ok(())
+}
+
+#[test]
+fn links_in_tables_are_rendered() -> Result<()> {
+    use tsmd::Decorator;
+
+    let md = r#"| Header 1 | Header 2 |
+|----------|----------|
+| [Link A](https://a.com) | Cell B |
+| Cell C | [Link D](https://d.com) |"#;
+
+    let mut doc = make_document(md)?;
+    let mut font_system = FontSystem::new();
+    let state = doc.layout(&mut font_system);
+
+    // Find all links across all blocks (including table cells)
+    let mut link_count = 0;
+    let mut urls = Vec::new();
+    for block in &state.blocks {
+        for decorator in &block.decorators {
+            if let Decorator::Link(_, _, url) = decorator {
+                link_count += 1;
+                urls.push(url.clone());
+            }
+        }
+    }
+
+    assert_eq!(link_count, 2, "expected 2 links in table, got {}", link_count);
+    assert!(urls.contains(&"https://a.com".to_string()), "expected to find https://a.com");
+    assert!(urls.contains(&"https://d.com".to_string()), "expected to find https://d.com");
+
+    Ok(())
+}

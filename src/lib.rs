@@ -28,7 +28,8 @@ pub enum Decorator {
     NumberedItem(usize), // buffer_id for the shaped marker text
     BlockQuote,
     CodeBlock,
-    CodeSpan(usize, usize), // Byte range for inline code spans
+    CodeSpan(usize, usize),     // Byte range for inline code spans
+    Link(usize, usize, String), // Byte range in buffer and URL for links
     Table { col_count: usize },
     TableRow { is_header: bool },
     TableCell { col_index: usize },
@@ -312,7 +313,7 @@ impl DocumentState {
         attrs: &AttrStack,
         range: &Range,
         font_system: &mut FontSystem,
-    ) -> (Buffer, Vec<(usize, usize)>) {
+    ) -> (Buffer, Vec<(usize, usize)>, Vec<(usize, usize, String)>) {
         trace!(
             "laying out slice: {:?}",
             self.source
@@ -324,145 +325,236 @@ impl DocumentState {
         let mut spans: Vec<(&str, Attrs)> = Vec::new();
         let default_attrs = attr_stack.last().unwrap().clone();
         let mut code_span_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut link_ranges: Vec<(usize, usize, String)> = Vec::new();
         let mut buffer_byte_offset = 0usize; // Track current position in the buffer being built
-        let mut layout_inline =
-            |tree: &Tree, code_ranges: &mut Vec<(usize, usize)>, buffer_offset: &mut usize| {
-                trace!("laying out inline tree");
-                let mut entering = true;
-                let mut cursor = tree.walk();
-                let mut span_start = cursor.node().range().start_byte;
-                loop {
-                    let node = cursor.node();
-                    trace!("visiting inline node: {:?}, entering={}", node, entering);
-                    if entering {
-                        match node.kind() {
-                            "emphasis" | "strong_emphasis" => {
-                                let is_strong = node.kind() == "strong_emphasis";
-                                let delim_len = if is_strong { 2 } else { 1 };
-                                let curr_attrs = attr_stack.last().unwrap().clone();
-                                let span_stop = node.range().start_byte;
-                                let slice = self.source.byte_slice(span_start..span_stop);
-                                for chunk in slice.chunks() {
-                                    *buffer_offset += chunk.len();
-                                    spans.push((chunk, curr_attrs.clone()));
-                                }
-                                let new_attrs = if is_strong {
-                                    attr_stack
-                                        .last()
-                                        .unwrap()
-                                        .clone()
-                                        .weight(cosmic_text::Weight::BOLD)
-                                } else {
-                                    attr_stack
-                                        .last()
-                                        .unwrap()
-                                        .clone()
-                                        .style(cosmic_text::Style::Italic)
-                                };
-                                attr_stack.push(new_attrs);
-                                span_start = node.range().start_byte + delim_len;
-                            }
-                            "code_span" => {
-                                let curr_attrs = attr_stack.last().unwrap().clone();
-                                let span_stop = node.range().start_byte;
-                                let slice = self.source.byte_slice(span_start..span_stop);
-                                for chunk in slice.chunks() {
-                                    *buffer_offset += chunk.len();
-                                    spans.push((chunk, curr_attrs.clone()));
-                                }
-                                let new_attrs = attr_stack
-                                    .last()
-                                    .unwrap()
-                                    .clone()
-                                    .family(cosmic_text::Family::Monospace);
-                                attr_stack.push(new_attrs);
-                                let code_start_source = node.range().start_byte + 1; // Skip opening backtick
-                                let code_end_source = node.range().end_byte - 1; // Skip closing backtick
-                                // Record the buffer position where this code span will start
-                                let code_start_buffer = *buffer_offset;
-                                let code_length = code_end_source - code_start_source;
-                                let code_end_buffer = code_start_buffer + code_length;
-                                code_ranges.push((code_start_buffer, code_end_buffer));
-                                span_start = code_start_source;
-                            }
-                            ">" => {
-                                // Block quote continuation marker - output text before it, then skip it and any following space
-                                let curr_attrs = attr_stack.last().unwrap().clone();
-                                let span_stop = node.range().start_byte;
-                                if span_stop > span_start {
-                                    let slice = self.source.byte_slice(span_start..span_stop);
-                                    for chunk in slice.chunks() {
-                                        *buffer_offset += chunk.len();
-                                        spans.push((chunk, curr_attrs.clone()));
-                                    }
-                                }
-                                // Skip the ">" and any following whitespace (typically "> ")
-                                let mut skip_end = node.range().end_byte;
-                                while skip_end < range.end_byte {
-                                    if let Some(ch) =
-                                        self.source.get_char(self.source.byte_to_char(skip_end))
-                                    {
-                                        if ch == ' ' || ch == '\t' {
-                                            skip_end += 1;
-                                        } else {
-                                            break;
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                span_start = skip_end;
-                            }
-                            _ => {}
-                        }
-                        if !cursor.goto_first_child() {
-                            entering = false;
-                        }
-                    } else {
-                        let mut terminate_node_at_offset = |offset: usize, pop: bool| {
+        let mut layout_inline = |tree: &Tree,
+                                 code_ranges: &mut Vec<(usize, usize)>,
+                                 link_ranges: &mut Vec<(usize, usize, String)>,
+                                 buffer_offset: &mut usize| {
+            trace!("laying out inline tree");
+            let mut entering = true;
+            let mut cursor = tree.walk();
+            let mut span_start = cursor.node().range().start_byte;
+            let mut active_link: Option<(usize, String)> = None; // Track (start_offset, url) for the current link
+            loop {
+                let node = cursor.node();
+                trace!("visiting inline node: {:?}, entering={}", node, entering);
+                if entering {
+                    match node.kind() {
+                        "emphasis" | "strong_emphasis" => {
+                            let is_strong = node.kind() == "strong_emphasis";
+                            let delim_len = if is_strong { 2 } else { 1 };
                             let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().end_byte - offset;
+                            let span_stop = node.range().start_byte;
                             let slice = self.source.byte_slice(span_start..span_stop);
                             for chunk in slice.chunks() {
                                 *buffer_offset += chunk.len();
                                 spans.push((chunk, curr_attrs.clone()));
                             }
-                            if pop {
-                                attr_stack.pop();
-                            }
-                            node.range().end_byte
-                        };
-                        match node.kind() {
-                            "strong_emphasis" => {
-                                span_start = terminate_node_at_offset(2, true);
-                            }
-                            "emphasis" => {
-                                span_start = terminate_node_at_offset(1, true);
-                            }
-                            "code_span" => {
-                                span_start = terminate_node_at_offset(1, true); // Skip closing backtick
-                            }
-                            "inline" => {
-                                span_start = terminate_node_at_offset(0, false);
-                            }
-                            _ => {}
+                            let new_attrs = if is_strong {
+                                attr_stack
+                                    .last()
+                                    .unwrap()
+                                    .clone()
+                                    .weight(cosmic_text::Weight::BOLD)
+                            } else {
+                                attr_stack
+                                    .last()
+                                    .unwrap()
+                                    .clone()
+                                    .style(cosmic_text::Style::Italic)
+                            };
+                            attr_stack.push(new_attrs);
+                            span_start = node.range().start_byte + delim_len;
                         }
-                        if cursor.goto_next_sibling() {
-                            entering = true;
-                            continue;
-                        } else if cursor.goto_parent() {
-                            entering = false;
-                            continue;
-                        } else {
-                            break;
+                        "code_span" => {
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().start_byte;
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            for chunk in slice.chunks() {
+                                *buffer_offset += chunk.len();
+                                spans.push((chunk, curr_attrs.clone()));
+                            }
+                            let new_attrs = attr_stack
+                                .last()
+                                .unwrap()
+                                .clone()
+                                .family(cosmic_text::Family::Monospace);
+                            attr_stack.push(new_attrs);
+                            let code_start_source = node.range().start_byte + 1; // Skip opening backtick
+                            let code_end_source = node.range().end_byte - 1; // Skip closing backtick
+                            // Record the buffer position where this code span will start
+                            let code_start_buffer = *buffer_offset;
+                            let code_length = code_end_source - code_start_source;
+                            let code_end_buffer = code_start_buffer + code_length;
+                            code_ranges.push((code_start_buffer, code_end_buffer));
+                            span_start = code_start_source;
                         }
+                        "inline_link" => {
+                            // Output text before the link
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().start_byte;
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            for chunk in slice.chunks() {
+                                *buffer_offset += chunk.len();
+                                spans.push((chunk, curr_attrs.clone()));
+                            }
+
+                            // Extract the URL from link_destination child
+                            let mut link_url = String::new();
+                            let mut child_cursor = node.walk();
+                            if child_cursor.goto_first_child() {
+                                loop {
+                                    if child_cursor.node().kind() == "link_destination" {
+                                        let dest_range = child_cursor.node().range();
+                                        link_url = self
+                                            .source
+                                            .byte_slice(dest_range.start_byte..dest_range.end_byte)
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .to_string();
+                                        break;
+                                    }
+                                    if !child_cursor.goto_next_sibling() {
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // Apply blue color for links and push to attr stack
+                            // This way child nodes (including formatted text) will inherit the blue color
+                            let link_attrs = attr_stack
+                                .last()
+                                .unwrap()
+                                .clone()
+                                .color(cosmic_text::Color::rgba(0, 102, 204, 255));
+                            attr_stack.push(link_attrs);
+
+                            // Track the link start position and URL
+                            active_link = Some((*buffer_offset, link_url));
+
+                            // Skip past the opening "["
+                            span_start = node.range().start_byte + 1;
+                        }
+                        "[" | "]" | "(" | ")" => {
+                            // Skip link syntax tokens (brackets and parens)
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().start_byte;
+                            if span_stop > span_start {
+                                let slice = self.source.byte_slice(span_start..span_stop);
+                                for chunk in slice.chunks() {
+                                    *buffer_offset += chunk.len();
+                                    spans.push((chunk, curr_attrs.clone()));
+                                }
+                            }
+                            span_start = node.range().end_byte;
+                        }
+                        "link_destination" => {
+                            // Skip the URL entirely
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().start_byte;
+                            if span_stop > span_start {
+                                let slice = self.source.byte_slice(span_start..span_stop);
+                                for chunk in slice.chunks() {
+                                    *buffer_offset += chunk.len();
+                                    spans.push((chunk, curr_attrs.clone()));
+                                }
+                            }
+                            span_start = node.range().end_byte;
+                        }
+                        ">" => {
+                            // Block quote continuation marker - output text before it, then skip it and any following space
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().start_byte;
+                            if span_stop > span_start {
+                                let slice = self.source.byte_slice(span_start..span_stop);
+                                for chunk in slice.chunks() {
+                                    *buffer_offset += chunk.len();
+                                    spans.push((chunk, curr_attrs.clone()));
+                                }
+                            }
+                            // Skip the ">" and any following whitespace (typically "> ")
+                            let mut skip_end = node.range().end_byte;
+                            while skip_end < range.end_byte {
+                                if let Some(ch) =
+                                    self.source.get_char(self.source.byte_to_char(skip_end))
+                                {
+                                    if ch == ' ' || ch == '\t' {
+                                        skip_end += 1;
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            span_start = skip_end;
+                        }
+                        _ => {}
+                    }
+                    if !cursor.goto_first_child() {
+                        entering = false;
+                    }
+                } else {
+                    let mut terminate_node_at_offset = |offset: usize, pop: bool| {
+                        let curr_attrs = attr_stack.last().unwrap().clone();
+                        let span_stop = node.range().end_byte - offset;
+                        let slice = self.source.byte_slice(span_start..span_stop);
+                        for chunk in slice.chunks() {
+                            *buffer_offset += chunk.len();
+                            spans.push((chunk, curr_attrs.clone()));
+                        }
+                        if pop {
+                            attr_stack.pop();
+                        }
+                        node.range().end_byte
+                    };
+                    match node.kind() {
+                        "strong_emphasis" => {
+                            span_start = terminate_node_at_offset(2, true);
+                        }
+                        "emphasis" => {
+                            span_start = terminate_node_at_offset(1, true);
+                        }
+                        "code_span" => {
+                            span_start = terminate_node_at_offset(1, true); // Skip closing backtick
+                        }
+                        "inline_link" => {
+                            // Take the active link and record the range
+                            if let Some((link_start, url)) = active_link.take() {
+                                link_ranges.push((link_start, *buffer_offset, url));
+                            }
+                            // Pop the blue color attrs
+                            attr_stack.pop();
+                            // Skip past "](...)" to the end of the link
+                            span_start = node.range().end_byte;
+                        }
+                        "inline" => {
+                            span_start = terminate_node_at_offset(0, false);
+                        }
+                        _ => {}
+                    }
+                    if cursor.goto_next_sibling() {
+                        entering = true;
+                        continue;
+                    } else if cursor.goto_parent() {
+                        entering = false;
+                        continue;
+                    } else {
+                        break;
                     }
                 }
-            };
+            }
+        };
 
-        inline_roots
-            .iter()
-            .for_each(|tree| layout_inline(tree, &mut code_span_ranges, &mut buffer_byte_offset));
+        inline_roots.iter().for_each(|tree| {
+            layout_inline(
+                tree,
+                &mut code_span_ranges,
+                &mut link_ranges,
+                &mut buffer_byte_offset,
+            )
+        });
         let mut buffer = Buffer::new(font_system, self.base_metrics);
         buffer.set_rich_text(
             font_system,
@@ -472,7 +564,7 @@ impl DocumentState {
             None,
         );
         buffer.shape_until_scroll(font_system, false);
-        (buffer, code_span_ranges)
+        (buffer, code_span_ranges, link_ranges)
     }
 
     fn inline_trees_in_range(&self, range: &Range) -> Vec<&Tree> {
@@ -498,16 +590,16 @@ impl DocumentState {
     }
 
     pub fn layout(&mut self, font_system: &mut FontSystem) -> LayoutState {
-        let mut attr_stack = AttrStack::new();
         let mut blocks = Vec::new();
         let mut curr_blk_id: Option<usize> = None;
-        attr_stack.push(Attrs::new().metrics(self.base_metrics));
         let mut inline_tree_ranges: Vec<(usize, AttrStack, Range)> = Vec::new(); // (block_id, attr_stack, range)
         let mut marker_texts: Vec<(usize, String)> = Vec::new(); // (block_id, marker_text)
         let mut code_blocks: Vec<(usize, String)> = Vec::new(); // (block_id, code_content)
         let mut cursor = self.blk_tree.walk();
         let mut entering = true;
         let mut roots = Vec::new();
+        let mut attr_stack = AttrStack::new();
+        attr_stack.push(Attrs::new().metrics(self.base_metrics));
         loop {
             let node = cursor.node();
             trace!("visiting block node: {:?}, entering={}", node, entering);
@@ -824,7 +916,7 @@ impl DocumentState {
         // Create inline buffers first (keeps existing buffer_id references valid)
         let mut buffers: Vec<Buffer> = Vec::new();
         for (block_id, attr_stack, range) in &inline_tree_ranges {
-            let (buffer, code_span_ranges) =
+            let (buffer, code_span_ranges, link_ranges) =
                 self.layout_inline_node(attr_stack, range, font_system);
             buffers.push(buffer);
             // Add CodeSpan decorators to the block for each inline code span
@@ -832,6 +924,12 @@ impl DocumentState {
                 blocks[*block_id]
                     .decorators
                     .push(Decorator::CodeSpan(start, end));
+            }
+            // Add Link decorators to the block for each link
+            for (start, end, url) in link_ranges {
+                blocks[*block_id]
+                    .decorators
+                    .push(Decorator::Link(start, end, url));
             }
         }
 
@@ -890,6 +988,67 @@ impl LayoutState {
         }
     }
 
+    fn draw_link_underlines<DrawFn>(
+        &self,
+        f: &mut DrawFn,
+        lrun: &cosmic_text::LayoutRun,
+        link_ranges: &[(usize, usize, String)],
+        x_offset: f32,
+        y_offset: f32,
+    ) where
+        DrawFn: FnMut(DrawCmd),
+    {
+        if link_ranges.is_empty() {
+            return;
+        }
+
+        let underline_thickness = self.metrics.font_size * 0.05;
+        let underline_offset = self.metrics.font_size * 0.15;
+
+        let mut i = 0;
+        while i < lrun.glyphs.len() {
+            let glyph = &lrun.glyphs[i];
+
+            let in_link = link_ranges
+                .iter()
+                .any(|(start, end, _)| glyph.start >= *start && glyph.start < *end);
+
+            if in_link {
+                let mut min_x = glyph.x;
+                let mut max_x = glyph.x + glyph.w;
+                let mut j = i + 1;
+
+                while j < lrun.glyphs.len() {
+                    let next_glyph = &lrun.glyphs[j];
+                    let next_in_link = link_ranges.iter().any(|(start, end, _)| {
+                        next_glyph.start >= *start && next_glyph.start < *end
+                    });
+
+                    if !next_in_link {
+                        break;
+                    }
+
+                    min_x = min_x.min(next_glyph.x);
+                    max_x = max_x.max(next_glyph.x + next_glyph.w);
+                    j += 1;
+                }
+
+                f(DrawCmd::Line {
+                    x_start: x_offset + min_x,
+                    y_start: y_offset + lrun.line_y + underline_offset,
+                    x_end: x_offset + max_x,
+                    y_end: y_offset + lrun.line_y + underline_offset,
+                    width: underline_thickness,
+                    color: Color::rgba(0, 102, 204, 255),
+                });
+
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn draw_block<DrawFn>(
         &self,
         f: &mut DrawFn,
@@ -903,6 +1062,7 @@ impl LayoutState {
         let (x_start, y_start) = (x_offset, y_offset);
         let mut is_code_block = false;
         let mut code_span_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut link_ranges: Vec<(usize, usize, String)> = Vec::new();
         for decorator in &block.decorators {
             match decorator {
                 Decorator::Bullet => {
@@ -949,6 +1109,9 @@ impl LayoutState {
                 }
                 Decorator::CodeSpan(start, end) => {
                     code_span_ranges.push((*start, *end));
+                }
+                Decorator::Link(start, end, url) => {
+                    link_ranges.push((*start, *end, url.clone()));
                 }
                 Decorator::Table { col_count: _ } => {
                     // Table just acts as a container - rows handle the layout
@@ -1060,6 +1223,9 @@ impl LayoutState {
                 for grun in glyph_runs {
                     f(DrawCmd::GlyphRun(grun));
                 }
+
+                // Draw underlines for links after text is rendered
+                self.draw_link_underlines(f, &lrun, &link_ranges, x_offset, y_offset);
             }
             y_offset += buffer_height;
 
@@ -1139,6 +1305,14 @@ impl LayoutState {
                     }
                     let cell = &self.blocks[*cell_id];
                     if let Some(bid) = cell.buffer_id {
+                        // Collect link ranges from cell decorators
+                        let mut cell_link_ranges: Vec<(usize, usize, String)> = Vec::new();
+                        for decorator in &cell.decorators {
+                            if let Decorator::Link(start, end, url) = decorator {
+                                cell_link_ranges.push((*start, *end, url.clone()));
+                            }
+                        }
+
                         let buffer = &self.buffers[bid];
                         for lrun in buffer.layout_runs() {
                             let glyph_runs =
@@ -1146,6 +1320,15 @@ impl LayoutState {
                             for grun in glyph_runs {
                                 f(DrawCmd::GlyphRun(grun));
                             }
+
+                            // Draw underlines for links in table cells
+                            self.draw_link_underlines(
+                                f,
+                                &lrun,
+                                &cell_link_ranges,
+                                cell_x + cell_padding,
+                                row_y,
+                            );
                         }
                     }
                     cell_x += col_widths[col_idx];

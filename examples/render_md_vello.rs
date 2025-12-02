@@ -282,6 +282,8 @@ fn main() -> Result<()> {
     let md = r#"# Heading One
 Some *italic* text and a regular paragraph with `inline code` that should wrap when the window is narrow.
 
+Visit [Rust's website](https://rust-lang.org) or check out the [documentation](https://doc.rust-lang.org).
+
 ## Code Examples
 
 Here's a fenced code block:
@@ -300,20 +302,20 @@ And here's an indented code block:
     }
 
 ## Heading Two
-Another paragraph with `code` and more text.
-- First item
+Another paragraph with `code` and more text. Learn more at [GitHub](https://github.com).
+- First item with a [link](https://example.com)
 - Second item with *emphasis*
 - Third item with **strong emphasis** and `code()`
 
-> This is a blockquote with `code`
+> This is a blockquote with `code` and a [link](https://blockquote.com)
 > with multiple lines
 
-1. Numbered item with `variable = 42`
+1. Numbered item with `variable = 42` and a [reference](https://docs.rs)
 2. Another numbered item
 
 | Header 1 | Header 2 | Header 3 |
 |----------|----------|----------|
-| Cell A   | `code`   | Cell C   |
+| Cell A   | `code`   | [Link](https://link.com) |
 | Cell D   | Cell *E* | Cell F   |
 "#;
 

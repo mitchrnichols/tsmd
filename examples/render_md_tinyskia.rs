@@ -177,10 +177,14 @@ fn main() -> Result<()> {
 
     let md = r#"# Heading One
 Some *italic* text and `inline code` in a regular paragraph that should wrap when the window is narrow.
+
+Check out [this link](https://example.com) and [another link](https://rust-lang.org) for more information.
+
 ## Heading Two
-Another paragraph with `code` elements.
+Another paragraph with `code` elements and a [link to GitHub](https://github.com).
 - First item with `code()`
 - Second item with *emphasis*
+- Third item with a [nested link](https://docs.rs)
 "#;
 
     let mut app = App::new(md)?;
