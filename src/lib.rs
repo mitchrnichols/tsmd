@@ -28,6 +28,7 @@ pub enum Decorator {
     NumberedItem(usize), // buffer_id for the shaped marker text
     BlockQuote,
     CodeBlock,
+    CodeSpan(usize, usize), // Byte range for inline code spans
     Table { col_count: usize },
     TableRow { is_header: bool },
     TableCell { col_index: usize },
@@ -35,14 +36,19 @@ pub enum Decorator {
 
 pub struct BlockLayout {
     pub buffer_id: Option<usize>,
-    pub decorator: Option<Decorator>,
+    pub decorators: Vec<Decorator>,
     pub parent_id: Option<usize>,
     pub child_ids: Vec<usize>,
 }
 
 impl BlockLayout {
     pub fn new() -> Self {
-        BlockLayout { buffer_id: None, decorator: None, parent_id: None, child_ids: Vec::new() }
+        BlockLayout {
+            buffer_id: None,
+            decorators: Vec::new(),
+            parent_id: None,
+            child_ids: Vec::new(),
+        }
     }
 }
 
@@ -51,7 +57,6 @@ pub struct LayoutState {
     pub blocks: Vec<BlockLayout>,
     pub buffers: Vec<Buffer>,
     pub metrics: Metrics,
-    pub code_spans: Vec<Vec<(usize, usize)>>, // Byte ranges of code spans for each buffer
 }
 
 #[derive(Debug)]
@@ -70,41 +75,70 @@ pub struct GlyphRun {
 }
 
 impl GlyphRun {
-    pub fn from_layout_run(run: &cosmic_text::LayoutRun, y_offset: f32, x_offset: f32) -> Vec<Self> {
+    pub fn from_layout_run(
+        run: &cosmic_text::LayoutRun,
+        y_offset: f32,
+        x_offset: f32,
+    ) -> Vec<Self> {
         use cosmic_text::Color;
 
         let mut out: Vec<Self> = Vec::new();
         let mut curr: Option<(fontdb::ID, f32, Color, Vec<Glyph>)> = None;
         trace!("converting layout run to glyph run, text: {}", run.text);
-        trace!("converting layout run to glyph run, position: x: {}, y: {}", x_offset, y_offset);
+        trace!(
+            "converting layout run to glyph run, position: x: {}, y: {}",
+            x_offset, y_offset
+        );
         for g in run.glyphs {
             let color = g.color_opt.unwrap_or(Color::rgba(0, 0, 0, 255));
             let key = (g.font_id, g.font_size, color);
 
             match &mut curr {
                 Some((fid, size, col, glyphs)) if (*fid, *size, *col) == key => {
-                    glyphs.push(Glyph { id: g.glyph_id, x: g.x + x_offset, y: g.y + run.line_y + y_offset });
+                    glyphs.push(Glyph {
+                        id: g.glyph_id,
+                        x: g.x + x_offset,
+                        y: g.y + run.line_y + y_offset,
+                    });
                 }
                 Some((fid, size, col, glyphs)) => {
-                    out.push(GlyphRun { id: *fid, size: *size, color: *col, glyphs: std::mem::take(glyphs) });
+                    out.push(GlyphRun {
+                        id: *fid,
+                        size: *size,
+                        color: *col,
+                        glyphs: std::mem::take(glyphs),
+                    });
                     *fid = key.0;
                     *size = key.1;
                     *col = key.2;
-                    glyphs.push(Glyph { id: g.glyph_id, x: g.x + x_offset, y: g.y + run.line_y + y_offset });
+                    glyphs.push(Glyph {
+                        id: g.glyph_id,
+                        x: g.x + x_offset,
+                        y: g.y + run.line_y + y_offset,
+                    });
                 }
                 None => {
                     curr = Some((
                         key.0,
                         key.1,
                         key.2,
-                        vec![Glyph { id: g.glyph_id, x: g.x + x_offset, y: g.y + run.line_y + y_offset }],
+                        vec![Glyph {
+                            id: g.glyph_id,
+                            x: g.x + x_offset,
+                            y: g.y + run.line_y + y_offset,
+                        }],
                     ));
                 }
             }
         }
 
         if let Some((fid, size, col, glyphs)) = curr {
-            out.push(GlyphRun { id: fid, size, color: col, glyphs });
+            out.push(GlyphRun {
+                id: fid,
+                size,
+                color: col,
+                glyphs,
+            });
         }
         out
     }
@@ -113,9 +147,27 @@ impl GlyphRun {
 #[derive(Debug)]
 pub enum DrawCmd {
     GlyphRun(GlyphRun),
-    FillCircle { x: f32, y: f32, r: f32, color: Color },
-    Line { x_start: f32, y_start: f32, x_end: f32, y_end: f32, width: f32, color: Color },
-    FillRect { x: f32, y: f32, width: f32, height: f32, color: Color },
+    FillCircle {
+        x: f32,
+        y: f32,
+        r: f32,
+        color: Color,
+    },
+    Line {
+        x_start: f32,
+        y_start: f32,
+        x_end: f32,
+        y_end: f32,
+        width: f32,
+        color: Color,
+    },
+    FillRect {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: Color,
+    },
 }
 
 impl DocumentState {
@@ -124,7 +176,9 @@ impl DocumentState {
         let blk_lang = LANGUAGE.into();
         let inl_lang = INLINE_LANGUAGE.into();
         let len = source.len_bytes();
-        parser.set_language(&blk_lang).expect("failed to configure the block parser");
+        parser
+            .set_language(&blk_lang)
+            .expect("failed to configure the block parser");
         let blk_tree = parser
             .parse_with_options(
                 &mut |byte, _| {
@@ -140,7 +194,9 @@ impl DocumentState {
                 None,
             )
             .unwrap();
-        parser.set_language(&inl_lang).expect("failed to configure the inline parser");
+        parser
+            .set_language(&inl_lang)
+            .expect("failed to configure the inline parser");
         let mut inl_trees: Vec<(Range, Tree)> = Vec::new();
         let mut cursor = blk_tree.walk();
         let inline_id = blk_lang.id_for_node_kind("inline", true);
@@ -165,7 +221,11 @@ impl DocumentState {
             parser.set_included_ranges(&[range])?;
             trace!(
                 "Found inline node: {}",
-                source.get_byte_slice(range.start_byte..range.end_byte).unwrap().as_str().unwrap()
+                source
+                    .get_byte_slice(range.start_byte..range.end_byte)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
             );
             let inl_tree = parser
                 .parse_with_options(
@@ -185,7 +245,15 @@ impl DocumentState {
             inl_trees.push((range, inl_tree));
         }
         drop(cursor);
-        Ok(Self { source, parser, blk_lang, inl_lang, blk_tree, inl_trees, base_metrics: Metrics::new(15.0, 20.0) })
+        Ok(Self {
+            source,
+            parser,
+            blk_lang,
+            inl_lang,
+            blk_tree,
+            inl_trees,
+            base_metrics: Metrics::new(15.0, 20.0),
+        })
     }
 
     // invariant: cursor points to atx_heading node
@@ -228,7 +296,13 @@ impl DocumentState {
         text.as_str()
             .unwrap_or("")
             .lines()
-            .map(|line| if line.len() >= 4 && line.chars().take(4).all(|c| c == ' ') { &line[4..] } else { line })
+            .map(|line| {
+                if line.len() >= 4 && line.chars().take(4).all(|c| c == ' ') {
+                    &line[4..]
+                } else {
+                    line
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -239,136 +313,164 @@ impl DocumentState {
         range: &Range,
         font_system: &mut FontSystem,
     ) -> (Buffer, Vec<(usize, usize)>) {
-        trace!("laying out slice: {:?}", self.source.byte_slice(range.start_byte..range.end_byte).as_str());
+        trace!(
+            "laying out slice: {:?}",
+            self.source
+                .byte_slice(range.start_byte..range.end_byte)
+                .as_str()
+        );
         let mut attr_stack = attrs.clone();
         let inline_roots = self.inline_trees_in_range(range);
         let mut spans: Vec<(&str, Attrs)> = Vec::new();
         let default_attrs = attr_stack.last().unwrap().clone();
         let mut code_span_ranges: Vec<(usize, usize)> = Vec::new();
         let mut buffer_byte_offset = 0usize; // Track current position in the buffer being built
-        let mut layout_inline = |tree: &Tree, code_ranges: &mut Vec<(usize, usize)>, buffer_offset: &mut usize| {
-            trace!("laying out inline tree");
-            let mut entering = true;
-            let mut cursor = tree.walk();
-            let mut span_start = cursor.node().range().start_byte;
-            loop {
-                let node = cursor.node();
-                trace!("visiting inline node: {:?}, entering={}", node, entering);
-                if entering {
-                    match node.kind() {
-                        "emphasis" | "strong_emphasis" => {
-                            let is_strong = node.kind() == "strong_emphasis";
-                            let delim_len = if is_strong { 2 } else { 1 };
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().start_byte;
-                            let slice = self.source.byte_slice(span_start..span_stop);
-                            for chunk in slice.chunks() {
-                                *buffer_offset += chunk.len();
-                                spans.push((chunk, curr_attrs.clone()));
-                            }
-                            let new_attrs = if is_strong {
-                                attr_stack.last().unwrap().clone().weight(cosmic_text::Weight::BOLD)
-                            } else {
-                                attr_stack.last().unwrap().clone().style(cosmic_text::Style::Italic)
-                            };
-                            attr_stack.push(new_attrs);
-                            span_start = node.range().start_byte + delim_len;
-                        }
-                        "code_span" => {
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().start_byte;
-                            let slice = self.source.byte_slice(span_start..span_stop);
-                            for chunk in slice.chunks() {
-                                *buffer_offset += chunk.len();
-                                spans.push((chunk, curr_attrs.clone()));
-                            }
-                            let new_attrs = attr_stack.last().unwrap().clone().family(cosmic_text::Family::Monospace);
-                            attr_stack.push(new_attrs);
-                            let code_start_source = node.range().start_byte + 1; // Skip opening backtick
-                            let code_end_source = node.range().end_byte - 1; // Skip closing backtick
-                            // Record the buffer position where this code span will start
-                            let code_start_buffer = *buffer_offset;
-                            let code_length = code_end_source - code_start_source;
-                            let code_end_buffer = code_start_buffer + code_length;
-                            code_ranges.push((code_start_buffer, code_end_buffer));
-                            span_start = code_start_source;
-                        }
-                        ">" => {
-                            // Block quote continuation marker - output text before it, then skip it and any following space
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().start_byte;
-                            if span_stop > span_start {
+        let mut layout_inline =
+            |tree: &Tree, code_ranges: &mut Vec<(usize, usize)>, buffer_offset: &mut usize| {
+                trace!("laying out inline tree");
+                let mut entering = true;
+                let mut cursor = tree.walk();
+                let mut span_start = cursor.node().range().start_byte;
+                loop {
+                    let node = cursor.node();
+                    trace!("visiting inline node: {:?}, entering={}", node, entering);
+                    if entering {
+                        match node.kind() {
+                            "emphasis" | "strong_emphasis" => {
+                                let is_strong = node.kind() == "strong_emphasis";
+                                let delim_len = if is_strong { 2 } else { 1 };
+                                let curr_attrs = attr_stack.last().unwrap().clone();
+                                let span_stop = node.range().start_byte;
                                 let slice = self.source.byte_slice(span_start..span_stop);
                                 for chunk in slice.chunks() {
                                     *buffer_offset += chunk.len();
                                     spans.push((chunk, curr_attrs.clone()));
                                 }
+                                let new_attrs = if is_strong {
+                                    attr_stack
+                                        .last()
+                                        .unwrap()
+                                        .clone()
+                                        .weight(cosmic_text::Weight::BOLD)
+                                } else {
+                                    attr_stack
+                                        .last()
+                                        .unwrap()
+                                        .clone()
+                                        .style(cosmic_text::Style::Italic)
+                                };
+                                attr_stack.push(new_attrs);
+                                span_start = node.range().start_byte + delim_len;
                             }
-                            // Skip the ">" and any following whitespace (typically "> ")
-                            let mut skip_end = node.range().end_byte;
-                            while skip_end < range.end_byte {
-                                if let Some(ch) = self.source.get_char(self.source.byte_to_char(skip_end)) {
-                                    if ch == ' ' || ch == '\t' {
-                                        skip_end += 1;
+                            "code_span" => {
+                                let curr_attrs = attr_stack.last().unwrap().clone();
+                                let span_stop = node.range().start_byte;
+                                let slice = self.source.byte_slice(span_start..span_stop);
+                                for chunk in slice.chunks() {
+                                    *buffer_offset += chunk.len();
+                                    spans.push((chunk, curr_attrs.clone()));
+                                }
+                                let new_attrs = attr_stack
+                                    .last()
+                                    .unwrap()
+                                    .clone()
+                                    .family(cosmic_text::Family::Monospace);
+                                attr_stack.push(new_attrs);
+                                let code_start_source = node.range().start_byte + 1; // Skip opening backtick
+                                let code_end_source = node.range().end_byte - 1; // Skip closing backtick
+                                // Record the buffer position where this code span will start
+                                let code_start_buffer = *buffer_offset;
+                                let code_length = code_end_source - code_start_source;
+                                let code_end_buffer = code_start_buffer + code_length;
+                                code_ranges.push((code_start_buffer, code_end_buffer));
+                                span_start = code_start_source;
+                            }
+                            ">" => {
+                                // Block quote continuation marker - output text before it, then skip it and any following space
+                                let curr_attrs = attr_stack.last().unwrap().clone();
+                                let span_stop = node.range().start_byte;
+                                if span_stop > span_start {
+                                    let slice = self.source.byte_slice(span_start..span_stop);
+                                    for chunk in slice.chunks() {
+                                        *buffer_offset += chunk.len();
+                                        spans.push((chunk, curr_attrs.clone()));
+                                    }
+                                }
+                                // Skip the ">" and any following whitespace (typically "> ")
+                                let mut skip_end = node.range().end_byte;
+                                while skip_end < range.end_byte {
+                                    if let Some(ch) =
+                                        self.source.get_char(self.source.byte_to_char(skip_end))
+                                    {
+                                        if ch == ' ' || ch == '\t' {
+                                            skip_end += 1;
+                                        } else {
+                                            break;
+                                        }
                                     } else {
                                         break;
                                     }
-                                } else {
-                                    break;
                                 }
+                                span_start = skip_end;
                             }
-                            span_start = skip_end;
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                    if !cursor.goto_first_child() {
-                        entering = false;
-                    }
-                } else {
-                    let mut terminate_node_at_offset = |offset: usize, pop: bool| {
-                        let curr_attrs = attr_stack.last().unwrap().clone();
-                        let span_stop = node.range().end_byte - offset;
-                        let slice = self.source.byte_slice(span_start..span_stop);
-                        for chunk in slice.chunks() {
-                            *buffer_offset += chunk.len();
-                            spans.push((chunk, curr_attrs.clone()));
+                        if !cursor.goto_first_child() {
+                            entering = false;
                         }
-                        if pop {
-                            attr_stack.pop();
-                        }
-                        node.range().end_byte
-                    };
-                    match node.kind() {
-                        "strong_emphasis" => {
-                            span_start = terminate_node_at_offset(2, true);
-                        }
-                        "emphasis" => {
-                            span_start = terminate_node_at_offset(1, true);
-                        }
-                        "code_span" => {
-                            span_start = terminate_node_at_offset(1, true); // Skip closing backtick
-                        }
-                        "inline" => {
-                            span_start = terminate_node_at_offset(0, false);
-                        }
-                        _ => {}
-                    }
-                    if cursor.goto_next_sibling() {
-                        entering = true;
-                        continue;
-                    } else if cursor.goto_parent() {
-                        entering = false;
-                        continue;
                     } else {
-                        break;
+                        let mut terminate_node_at_offset = |offset: usize, pop: bool| {
+                            let curr_attrs = attr_stack.last().unwrap().clone();
+                            let span_stop = node.range().end_byte - offset;
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            for chunk in slice.chunks() {
+                                *buffer_offset += chunk.len();
+                                spans.push((chunk, curr_attrs.clone()));
+                            }
+                            if pop {
+                                attr_stack.pop();
+                            }
+                            node.range().end_byte
+                        };
+                        match node.kind() {
+                            "strong_emphasis" => {
+                                span_start = terminate_node_at_offset(2, true);
+                            }
+                            "emphasis" => {
+                                span_start = terminate_node_at_offset(1, true);
+                            }
+                            "code_span" => {
+                                span_start = terminate_node_at_offset(1, true); // Skip closing backtick
+                            }
+                            "inline" => {
+                                span_start = terminate_node_at_offset(0, false);
+                            }
+                            _ => {}
+                        }
+                        if cursor.goto_next_sibling() {
+                            entering = true;
+                            continue;
+                        } else if cursor.goto_parent() {
+                            entering = false;
+                            continue;
+                        } else {
+                            break;
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        inline_roots.iter().for_each(|tree| layout_inline(tree, &mut code_span_ranges, &mut buffer_byte_offset));
+        inline_roots
+            .iter()
+            .for_each(|tree| layout_inline(tree, &mut code_span_ranges, &mut buffer_byte_offset));
         let mut buffer = Buffer::new(font_system, self.base_metrics);
-        buffer.set_rich_text(font_system, spans, &default_attrs, cosmic_text::Shaping::Advanced, None);
+        buffer.set_rich_text(
+            font_system,
+            spans,
+            &default_attrs,
+            cosmic_text::Shaping::Advanced,
+            None,
+        );
         buffer.shape_until_scroll(font_system, false);
         (buffer, code_span_ranges)
     }
@@ -385,11 +487,13 @@ impl DocumentState {
         self.inl_trees
             .iter()
             .enumerate()
-            .filter_map(
-                |(i, (r, _))| {
-                    if range.start_byte <= r.start_byte && range.end_byte >= r.end_byte { Some(i) } else { None }
-                },
-            )
+            .filter_map(|(i, (r, _))| {
+                if range.start_byte <= r.start_byte && range.end_byte >= r.end_byte {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 
@@ -398,7 +502,7 @@ impl DocumentState {
         let mut blocks = Vec::new();
         let mut curr_blk_id: Option<usize> = None;
         attr_stack.push(Attrs::new().metrics(self.base_metrics));
-        let mut inline_tree_ranges: Vec<(AttrStack, Range)> = Vec::new();
+        let mut inline_tree_ranges: Vec<(usize, AttrStack, Range)> = Vec::new(); // (block_id, attr_stack, range)
         let mut marker_texts: Vec<(usize, String)> = Vec::new(); // (block_id, marker_text)
         let mut code_blocks: Vec<(usize, String)> = Vec::new(); // (block_id, code_content)
         let mut cursor = self.blk_tree.walk();
@@ -419,10 +523,12 @@ impl DocumentState {
                             _ => 16.0,
                         };
                         let metrics = Metrics::new(size, size);
-                        let attrs = Attrs::new().metrics(metrics).weight(cosmic_text::Weight::SEMIBOLD);
+                        let attrs = Attrs::new()
+                            .metrics(metrics)
+                            .weight(cosmic_text::Weight::SEMIBOLD);
                         attr_stack.push(attrs);
                         blocks.push(BlockLayout {
-                            decorator: None,
+                            decorators: Vec::new(),
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -437,7 +543,7 @@ impl DocumentState {
                     }
                     "block_quote" => {
                         blocks.push(BlockLayout {
-                            decorator: Some(Decorator::BlockQuote),
+                            decorators: vec![Decorator::BlockQuote],
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -453,7 +559,7 @@ impl DocumentState {
                     "fenced_code_block" => {
                         let code_content = self.extract_fenced_code_content(&mut cursor);
                         blocks.push(BlockLayout {
-                            decorator: Some(Decorator::CodeBlock),
+                            decorators: vec![Decorator::CodeBlock],
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -470,7 +576,7 @@ impl DocumentState {
                     "indented_code_block" => {
                         let code_content = self.extract_indented_code_content(&mut cursor);
                         blocks.push(BlockLayout {
-                            decorator: Some(Decorator::CodeBlock),
+                            decorators: vec![Decorator::CodeBlock],
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -486,7 +592,7 @@ impl DocumentState {
                     }
                     "paragraph" => {
                         blocks.push(BlockLayout {
-                            decorator: None,
+                            decorators: Vec::new(),
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -500,15 +606,20 @@ impl DocumentState {
                         curr_blk_id = Some(next_blk_id);
                     }
                     "inline" => {
-                        inline_tree_ranges.push((attr_stack.clone(), node.range().clone()));
+                        let block_id = curr_blk_id.expect("current block is none!");
+                        inline_tree_ranges.push((
+                            block_id,
+                            attr_stack.clone(),
+                            node.range().clone(),
+                        ));
                         let buffer_id = inline_tree_ranges.len() - 1;
-                        if blocks[curr_blk_id.expect("current block is none!")].buffer_id.replace(buffer_id).is_some() {
+                        if blocks[block_id].buffer_id.replace(buffer_id).is_some() {
                             panic!("buffer id for block id {:?} is already set!", curr_blk_id);
                         }
                     }
                     "list_item" => {
                         blocks.push(BlockLayout {
-                            decorator: None,
+                            decorators: Vec::new(),
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -523,14 +634,17 @@ impl DocumentState {
                     }
                     "list_marker_minus" => {
                         if let Some(id) = curr_blk_id {
-                            blocks[id].decorator = Some(Decorator::Bullet);
+                            blocks[id].decorators.push(Decorator::Bullet);
                         }
                     }
                     "list_marker_dot" => {
                         if let Some(id) = curr_blk_id {
                             let range = node.range();
-                            let marker_text =
-                                self.source.byte_slice(range.start_byte..range.end_byte).as_str().unwrap_or("1.");
+                            let marker_text = self
+                                .source
+                                .byte_slice(range.start_byte..range.end_byte)
+                                .as_str()
+                                .unwrap_or("1.");
                             // Extract just the number part (e.g., "1. " -> "1.")
                             let number_text = marker_text.trim_end().to_string();
                             marker_texts.push((id, number_text));
@@ -544,7 +658,9 @@ impl DocumentState {
                             if child_cursor.goto_first_child() {
                                 // First child should be pipe_table_header
                                 let first_child_kind = child_cursor.node().kind();
-                                if first_child_kind == "pipe_table_row" || first_child_kind == "pipe_table_header" {
+                                if first_child_kind == "pipe_table_row"
+                                    || first_child_kind == "pipe_table_header"
+                                {
                                     if child_cursor.goto_first_child() {
                                         loop {
                                             if child_cursor.node().kind() == "pipe_table_cell" {
@@ -560,7 +676,7 @@ impl DocumentState {
                             count
                         };
                         blocks.push(BlockLayout {
-                            decorator: Some(Decorator::Table { col_count }),
+                            decorators: vec![Decorator::Table { col_count }],
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -576,7 +692,7 @@ impl DocumentState {
                     "pipe_table_header" => {
                         // Header row - create with is_header=true
                         blocks.push(BlockLayout {
-                            decorator: Some(Decorator::TableRow { is_header: true }),
+                            decorators: vec![Decorator::TableRow { is_header: true }],
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -595,7 +711,7 @@ impl DocumentState {
                     "pipe_table_row" => {
                         // Data rows - create with is_header=false
                         blocks.push(BlockLayout {
-                            decorator: Some(Decorator::TableRow { is_header: false }),
+                            decorators: vec![Decorator::TableRow { is_header: false }],
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -610,10 +726,14 @@ impl DocumentState {
                     }
                     "pipe_table_cell" => {
                         // Get column index based on position in row
-                        let col_index = if let Some(row_id) = curr_blk_id { blocks[row_id].child_ids.len() } else { 0 };
+                        let col_index = if let Some(row_id) = curr_blk_id {
+                            blocks[row_id].child_ids.len()
+                        } else {
+                            0
+                        };
 
                         blocks.push(BlockLayout {
-                            decorator: Some(Decorator::TableCell { col_index }),
+                            decorators: vec![Decorator::TableCell { col_index }],
                             parent_id: curr_blk_id,
                             child_ids: Vec::new(),
                             buffer_id: None,
@@ -627,7 +747,11 @@ impl DocumentState {
                         curr_blk_id = Some(next_blk_id);
 
                         // Now handle the inline content for this cell
-                        inline_tree_ranges.push((attr_stack.clone(), node.range().clone()));
+                        inline_tree_ranges.push((
+                            next_blk_id,
+                            attr_stack.clone(),
+                            node.range().clone(),
+                        ));
                         let buffer_id = inline_tree_ranges.len() - 1;
                         blocks[next_blk_id].buffer_id = Some(buffer_id);
                     }
@@ -643,18 +767,28 @@ impl DocumentState {
                 match node.kind() {
                     "atx_heading" => {
                         let _ = attr_stack.pop();
-                        curr_blk_id = blocks[curr_blk_id.expect("current block id is none!")].parent_id;
+                        curr_blk_id =
+                            blocks[curr_blk_id.expect("current block id is none!")].parent_id;
                     }
-                    "list_item" | "paragraph" | "block_quote" | "fenced_code_block" | "indented_code_block" => {
+                    "list_item"
+                    | "paragraph"
+                    | "block_quote"
+                    | "fenced_code_block"
+                    | "indented_code_block" => {
                         curr_blk_id = blocks[curr_blk_id.expect("current block is none!")].parent_id
                     }
                     "pipe_table" => {
-                        curr_blk_id = blocks[curr_blk_id.expect("current block is none!")].parent_id;
+                        curr_blk_id =
+                            blocks[curr_blk_id.expect("current block is none!")].parent_id;
                     }
                     "pipe_table_header" | "pipe_table_row" => {
                         // Pop back to the table
                         if let Some(id) = curr_blk_id {
-                            if matches!(blocks[id].decorator, Some(Decorator::TableRow { .. })) {
+                            if blocks[id]
+                                .decorators
+                                .iter()
+                                .any(|d| matches!(d, Decorator::TableRow { .. }))
+                            {
                                 curr_blk_id = blocks[id].parent_id;
                             }
                         }
@@ -662,7 +796,11 @@ impl DocumentState {
                     "pipe_table_cell" => {
                         // Pop back to the row
                         if let Some(id) = curr_blk_id {
-                            if matches!(blocks[id].decorator, Some(Decorator::TableCell { .. })) {
+                            if blocks[id]
+                                .decorators
+                                .iter()
+                                .any(|d| matches!(d, Decorator::TableCell { .. }))
+                            {
                                 curr_blk_id = blocks[id].parent_id;
                             }
                         }
@@ -685,37 +823,57 @@ impl DocumentState {
 
         // Create inline buffers first (keeps existing buffer_id references valid)
         let mut buffers: Vec<Buffer> = Vec::new();
-        let mut code_spans: Vec<Vec<(usize, usize)>> = Vec::new();
-        for (attr_stack, range) in &inline_tree_ranges {
-            let (buffer, spans) = self.layout_inline_node(attr_stack, range, font_system);
+        for (block_id, attr_stack, range) in &inline_tree_ranges {
+            let (buffer, code_span_ranges) =
+                self.layout_inline_node(attr_stack, range, font_system);
             buffers.push(buffer);
-            code_spans.push(spans);
+            // Add CodeSpan decorators to the block for each inline code span
+            for (start, end) in code_span_ranges {
+                blocks[*block_id]
+                    .decorators
+                    .push(Decorator::CodeSpan(start, end));
+            }
         }
 
         // Create marker buffers and update decorators with buffer IDs
         for (block_id, marker_text) in marker_texts {
             let mut buffer = Buffer::new(font_system, self.base_metrics);
-            buffer.set_text(font_system, &marker_text, &Attrs::new(), cosmic_text::Shaping::Advanced);
+            buffer.set_text(
+                font_system,
+                &marker_text,
+                &Attrs::new(),
+                cosmic_text::Shaping::Advanced,
+            );
             buffer.shape_until_scroll(font_system, false);
             let buffer_id = buffers.len();
             buffers.push(buffer);
-            code_spans.push(Vec::new()); // No code spans in marker buffers
-            blocks[block_id].decorator = Some(Decorator::NumberedItem(buffer_id));
+            blocks[block_id]
+                .decorators
+                .push(Decorator::NumberedItem(buffer_id));
         }
 
         // Create code block buffers and update blocks with buffer IDs
         for (block_id, code_content) in code_blocks {
             let attrs = Attrs::new().family(cosmic_text::Family::Monospace);
             let mut buffer = Buffer::new(font_system, self.base_metrics);
-            buffer.set_text(font_system, &code_content, &attrs, cosmic_text::Shaping::Advanced);
+            buffer.set_text(
+                font_system,
+                &code_content,
+                &attrs,
+                cosmic_text::Shaping::Advanced,
+            );
             buffer.shape_until_scroll(font_system, false);
             let buffer_id = buffers.len();
             buffers.push(buffer);
-            code_spans.push(Vec::new()); // No inline code spans in code block buffers
             blocks[block_id].buffer_id = Some(buffer_id);
         }
 
-        LayoutState { roots, blocks, buffers, metrics: self.base_metrics, code_spans }
+        LayoutState {
+            roots,
+            blocks,
+            buffers,
+            metrics: self.base_metrics,
+        }
     }
 }
 
@@ -743,14 +901,24 @@ impl LayoutState {
         DrawFn: FnMut(DrawCmd),
     {
         let (x_start, y_start) = (x_offset, y_offset);
-        if let Some(decorator) = &block.decorator {
+        let mut is_code_block = false;
+        let mut code_span_ranges: Vec<(usize, usize)> = Vec::new();
+        for decorator in &block.decorators {
             match decorator {
                 Decorator::Bullet => {
                     let radius = self.metrics.font_size / 5.0;
                     let x_center = x_offset + radius;
                     let y_center = y_offset + self.metrics.line_height / 2.0;
-                    trace!("Drawing round bullet with center: ({}, {}) and radius: {}", x_center, y_center, radius);
-                    f(DrawCmd::FillCircle { x: x_center, y: y_center, r: radius, color: Color::rgba(0, 0, 0, 255) });
+                    trace!(
+                        "Drawing round bullet with center: ({}, {}) and radius: {}",
+                        x_center, y_center, radius
+                    );
+                    f(DrawCmd::FillCircle {
+                        x: x_center,
+                        y: y_center,
+                        r: radius,
+                        color: Color::rgba(0, 0, 0, 255),
+                    });
                     x_offset = x_offset + 4.0 * radius;
                 }
                 Decorator::NumberedItem(buffer_id) => {
@@ -777,8 +945,12 @@ impl LayoutState {
                 Decorator::CodeBlock => {
                     // Code blocks will be drawn with a background and padding
                     // We'll handle this after we know the height
+                    is_code_block = true;
                 }
-                Decorator::Table { col_count } => {
+                Decorator::CodeSpan(start, end) => {
+                    code_span_ranges.push((*start, *end));
+                }
+                Decorator::Table { col_count: _ } => {
                     // Table just acts as a container - rows handle the layout
                     // We'll draw borders after all content is rendered
                 }
@@ -795,7 +967,7 @@ impl LayoutState {
             let mut buffer_height = 0.0;
 
             // For code blocks, add vertical spacing and draw background
-            if matches!(block.decorator, Some(Decorator::CodeBlock)) {
+            if is_code_block {
                 let padding = self.metrics.font_size * 0.3;
                 let vertical_margin = self.metrics.line_height * 0.5;
 
@@ -824,14 +996,11 @@ impl LayoutState {
                 // Note: Don't modify x_offset - background already has symmetric horizontal padding
             }
 
-            // Check if this buffer has inline code spans
-            let has_code_spans = bid < self.code_spans.len() && !self.code_spans[bid].is_empty();
-
             for lrun in buffer.layout_runs() {
                 // Draw backgrounds for inline code spans first
-                if has_code_spans {
+                if !code_span_ranges.is_empty() {
                     let code_padding = self.metrics.font_size * 0.15;
-                    let ranges = &self.code_spans[bid];
+                    let ranges = &code_span_ranges;
 
                     // Group consecutive glyphs that are in code spans
                     let mut i = 0;
@@ -839,8 +1008,9 @@ impl LayoutState {
                         let glyph = &lrun.glyphs[i];
 
                         // Check if this glyph is in a code span
-                        let in_code_span =
-                            ranges.iter().any(|(start, end)| glyph.start >= *start && glyph.start < *end);
+                        let in_code_span = ranges
+                            .iter()
+                            .any(|(start, end)| glyph.start >= *start && glyph.start < *end);
 
                         if in_code_span {
                             // Find the extent of consecutive code glyphs
@@ -850,9 +1020,9 @@ impl LayoutState {
 
                             while j < lrun.glyphs.len() {
                                 let next_glyph = &lrun.glyphs[j];
-                                let next_in_code = ranges
-                                    .iter()
-                                    .any(|(start, end)| next_glyph.start >= *start && next_glyph.start < *end);
+                                let next_in_code = ranges.iter().any(|(start, end)| {
+                                    next_glyph.start >= *start && next_glyph.start < *end
+                                });
 
                                 if !next_in_code {
                                     break;
@@ -894,7 +1064,7 @@ impl LayoutState {
             y_offset += buffer_height;
 
             // Add bottom margin for code blocks (no x_offset adjustment needed)
-            if matches!(block.decorator, Some(Decorator::CodeBlock)) {
+            if is_code_block {
                 let padding = self.metrics.font_size * 0.3;
                 let vertical_margin = self.metrics.line_height * 0.5;
                 // Add bottom padding (from background) and margin (matching top margin)
@@ -904,16 +1074,22 @@ impl LayoutState {
         }
 
         // Handle tables specially - calculate column widths across all rows first
-        if let Some(Decorator::Table { col_count }) = block.decorator {
+        if let Some(Decorator::Table { col_count }) = block.decorators.iter().find_map(|d| {
+            if let Decorator::Table { col_count } = d {
+                Some(d)
+            } else {
+                None
+            }
+        }) {
             let cell_padding = 5.0;
             let min_cell_width = 20.0;
 
             // Calculate column widths by examining all cells across all rows
-            let mut col_widths: Vec<f32> = vec![min_cell_width; col_count];
+            let mut col_widths: Vec<f32> = vec![min_cell_width; *col_count];
             for row_id in &block.child_ids {
                 let row = &self.blocks[*row_id];
                 for (col_idx, cell_id) in row.child_ids.iter().enumerate() {
-                    if col_idx >= col_count {
+                    if col_idx >= *col_count {
                         break;
                     }
                     let cell = &self.blocks[*cell_id];
@@ -926,7 +1102,8 @@ impl LayoutState {
                             }
                         }
                         // Add padding to the content width
-                        col_widths[col_idx] = col_widths[col_idx].max(cell_width + cell_padding * 2.0);
+                        col_widths[col_idx] =
+                            col_widths[col_idx].max(cell_width + cell_padding * 2.0);
                     }
                 }
             }
@@ -957,14 +1134,15 @@ impl LayoutState {
                 // Draw cells
                 let mut cell_x = x_offset;
                 for (col_idx, cell_id) in row.child_ids.iter().enumerate() {
-                    if col_idx >= col_count {
+                    if col_idx >= *col_count {
                         break;
                     }
                     let cell = &self.blocks[*cell_id];
                     if let Some(bid) = cell.buffer_id {
                         let buffer = &self.buffers[bid];
                         for lrun in buffer.layout_runs() {
-                            let glyph_runs = GlyphRun::from_layout_run(&lrun, row_y, cell_x + cell_padding);
+                            let glyph_runs =
+                                GlyphRun::from_layout_run(&lrun, row_y, cell_x + cell_padding);
                             for grun in glyph_runs {
                                 f(DrawCmd::GlyphRun(grun));
                             }
@@ -985,7 +1163,7 @@ impl LayoutState {
 
                 // Draw vertical lines for each column
                 let mut line_x = x_offset;
-                for col_idx in 0..=col_count {
+                for col_idx in 0..=*col_count {
                     f(DrawCmd::Line {
                         x_start: line_x,
                         y_start: row_y,
@@ -994,7 +1172,7 @@ impl LayoutState {
                         width: border_width,
                         color: border_color,
                     });
-                    if col_idx < col_count {
+                    if col_idx < *col_count {
                         line_x += col_widths[col_idx];
                     }
                 }
@@ -1011,7 +1189,11 @@ impl LayoutState {
                 width: border_width,
                 color: border_color,
             });
-        } else if matches!(block.decorator, Some(Decorator::TableRow { .. })) {
+        } else if block
+            .decorators
+            .iter()
+            .any(|d| matches!(d, Decorator::TableRow { .. }))
+        {
             // Table rows are handled by the parent Table block, skip here
         } else {
             for cid in &block.child_ids {
@@ -1020,7 +1202,7 @@ impl LayoutState {
             }
         }
 
-        if let Some(decorator) = &block.decorator {
+        for decorator in &block.decorators {
             match decorator {
                 Decorator::BlockQuote => {
                     let width = self.metrics.line_height / 10.0;
@@ -1036,7 +1218,10 @@ impl LayoutState {
                         width: self.metrics.line_height / 10.0,
                         color: Color::rgba(0, 0, 0, 255),
                     });
-                    trace!("Drawing block quote from ({}, {}) to ({}, {})", x0, y0, x1, y1);
+                    trace!(
+                        "Drawing block quote from ({}, {}) to ({}, {})",
+                        x0, y0, x1, y1
+                    );
                 }
                 _ => {}
             }

@@ -73,11 +73,11 @@ fn table_creates_correct_block_structure() -> Result<()> {
     let state = doc.layout(&mut font_system);
 
     // Find the table block
-    let table_block = state.blocks.iter().find(|b| matches!(b.decorator, Some(Decorator::Table { .. })));
+    let table_block = state.blocks.iter().find(|b| b.decorators.iter().any(|d| matches!(d, Decorator::Table { .. })));
     assert!(table_block.is_some(), "expected to find a Table block");
 
     let table = table_block.unwrap();
-    if let Some(Decorator::Table { col_count }) = &table.decorator {
+    if let Some(Decorator::Table { col_count }) = table.decorators.iter().find(|d| matches!(d, Decorator::Table { .. })) {
         assert_eq!(*col_count, 3, "expected 3 columns");
     }
 
@@ -86,7 +86,7 @@ fn table_creates_correct_block_structure() -> Result<()> {
 
     // Check that the first row is marked as header
     let first_row = &state.blocks[table.child_ids[0]];
-    if let Some(Decorator::TableRow { is_header }) = &first_row.decorator {
+    if let Some(Decorator::TableRow { is_header }) = first_row.decorators.iter().find(|d| matches!(d, Decorator::TableRow { .. })) {
         assert!(*is_header, "first row should be marked as header");
     } else {
         panic!("first row should have TableRow decorator");
@@ -94,7 +94,7 @@ fn table_creates_correct_block_structure() -> Result<()> {
 
     // Check that the second row is not a header
     let second_row = &state.blocks[table.child_ids[1]];
-    if let Some(Decorator::TableRow { is_header }) = &second_row.decorator {
+    if let Some(Decorator::TableRow { is_header }) = second_row.decorators.iter().find(|d| matches!(d, Decorator::TableRow { .. })) {
         assert!(!*is_header, "second row should not be marked as header");
     }
 
@@ -107,7 +107,7 @@ fn table_creates_correct_block_structure() -> Result<()> {
         for (col_idx, cell_id) in row.child_ids.iter().enumerate() {
             let cell = &state.blocks[*cell_id];
             assert!(cell.buffer_id.is_some(), "cell should have a buffer");
-            if let Some(Decorator::TableCell { col_index }) = &cell.decorator {
+            if let Some(Decorator::TableCell { col_index }) = cell.decorators.iter().find(|d| matches!(d, Decorator::TableCell { .. })) {
                 assert_eq!(*col_index, col_idx, "cell column index should match position");
             }
         }
@@ -201,12 +201,14 @@ fn ordered_list_creates_numbered_items() -> Result<()> {
     // Verify that blocks have NumberedItem decorators with valid buffer IDs
     let mut numbered_decorators = 0;
     for block in &state.blocks {
-        if let Some(Decorator::NumberedItem(buffer_id)) = &block.decorator {
-            // Verify the buffer exists and has content
-            assert!(*buffer_id < state.buffers.len(), "buffer_id out of bounds");
-            let buffer = &state.buffers[*buffer_id];
-            assert!(buffer.layout_runs().count() > 0, "marker buffer should have layout runs");
-            numbered_decorators += 1;
+        for decorator in &block.decorators {
+            if let Decorator::NumberedItem(buffer_id) = decorator {
+                // Verify the buffer exists and has content
+                assert!(*buffer_id < state.buffers.len(), "buffer_id out of bounds");
+                let buffer = &state.buffers[*buffer_id];
+                assert!(buffer.layout_runs().count() > 0, "marker buffer should have layout runs");
+                numbered_decorators += 1;
+            }
         }
     }
 
@@ -254,7 +256,7 @@ Paragraph after."#;
     let state = doc.layout(&mut font_system);
 
     // Find the code block
-    let code_block = state.blocks.iter().find(|b| matches!(b.decorator, Some(Decorator::CodeBlock)));
+    let code_block = state.blocks.iter().find(|b| b.decorators.iter().any(|d| matches!(d, Decorator::CodeBlock)));
     assert!(code_block.is_some(), "expected to find a CodeBlock decorator");
 
     // Verify the code block has a buffer
@@ -285,7 +287,7 @@ Paragraph after."#;
     let state = doc.layout(&mut font_system);
 
     // Find the code block
-    let code_block = state.blocks.iter().find(|b| matches!(b.decorator, Some(Decorator::CodeBlock)));
+    let code_block = state.blocks.iter().find(|b| b.decorators.iter().any(|d| matches!(d, Decorator::CodeBlock)));
     assert!(code_block.is_some(), "expected to find a CodeBlock decorator");
 
     // Verify the code block has a buffer
