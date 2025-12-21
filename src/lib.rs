@@ -1,15 +1,30 @@
-#![allow(unused_variables, unused_imports, dead_code)]
+pub mod vello_painter;
 use anyhow::Result;
-use color;
-use color::ColorSpaceTag;
-use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, SwashCache, fontdb};
 use log::trace;
-use ordered_float::OrderedFloat;
-use ropey::{Rope, RopeSlice};
-use std::collections::HashMap;
-use std::collections::HashSet;
-use tree_sitter::{Language, Parser, Point, Range, Tree, TreeCursor};
+use parley::LineHeight;
+use parley::TextStyle;
+pub use parley::fontique;
+use parley::{
+    FontStack, FontStyle, FontWeight, GenericFamily, Layout, LayoutContext, StyleProperty,
+};
+use peniko::Color;
+use ropey::Rope;
+use tree_sitter::{Language, Parser, Range, Tree, TreeCursor};
 use tree_sitter_md::{INLINE_LANGUAGE, LANGUAGE};
+
+pub struct Metrics {
+    pub font_size: f32,
+    pub line_height: f32,
+}
+
+impl Metrics {
+    pub fn new(font_size: f32, line_height: f32) -> Self {
+        Self {
+            font_size,
+            line_height,
+        }
+    }
+}
 
 pub struct DocumentState {
     pub source: Rope,
@@ -21,154 +36,703 @@ pub struct DocumentState {
     pub base_metrics: Metrics,
 }
 
-type AttrStack<'a> = Vec<Attrs<'a>>;
-
-pub enum Decorator {
-    Bullet,
-    NumberedItem(usize), // buffer_id for the shaped marker text
-    BlockQuote,
-    CodeBlock,
-    CodeSpan(usize, usize),     // Byte range for inline code spans
-    Link(usize, usize, String), // Byte range in buffer and URL for links
-    Table { col_count: usize },
-    TableRow { is_header: bool },
-    TableCell { col_index: usize },
+pub struct StyleStack<'a> {
+    stack: Vec<TextStyle<'a, Brush>>,
 }
 
-pub struct BlockLayout {
-    pub buffer_id: Option<usize>,
-    pub decorators: Vec<Decorator>,
-    pub parent_id: Option<usize>,
-    pub child_ids: Vec<usize>,
-}
-
-impl BlockLayout {
+impl<'a> StyleStack<'a> {
     pub fn new() -> Self {
-        BlockLayout {
-            buffer_id: None,
-            decorators: Vec::new(),
-            parent_id: None,
-            child_ids: Vec::new(),
+        Self {
+            stack: vec![TextStyle::default()],
+        }
+    }
+
+    pub fn with_base_style(font_size: f32, line_height: f32) -> Self {
+        let mut base = TextStyle::default();
+        base.font_size = font_size;
+        base.line_height = LineHeight::FontSizeRelative(line_height / font_size);
+        Self { stack: vec![base] }
+    }
+
+    pub fn current(&self) -> &TextStyle<'a, Brush> {
+        self.stack
+            .last()
+            .expect("style stack should never be empty")
+    }
+
+    pub fn current_mut(&mut self) -> &mut TextStyle<'a, Brush> {
+        self.stack
+            .last_mut()
+            .expect("style stack should never be empty")
+    }
+
+    pub fn push(&mut self) -> &mut TextStyle<'a, Brush> {
+        let current = self.current().clone();
+        self.stack.push(current);
+        self.stack.last_mut().unwrap()
+    }
+
+    pub fn push_heading(&mut self, level: u32) -> &mut TextStyle<'a, Brush> {
+        let style = self.push();
+        style.font_size = match level {
+            1 => 32.0,
+            2 => 28.0,
+            3 => 24.0,
+            4 => 20.0,
+            5 => 18.0,
+            _ => 16.0,
+        };
+
+        style.font_weight = FontWeight::SEMI_BOLD;
+        style.line_height = LineHeight::FontSizeRelative(1.3);
+        style
+    }
+
+    pub fn push_bold(&mut self) -> &mut TextStyle<'a, Brush> {
+        let style = self.push();
+        style.font_weight = FontWeight::BOLD;
+        style
+    }
+
+    pub fn push_italic(&mut self) -> &mut TextStyle<'a, Brush> {
+        let style = self.push();
+        style.font_style = FontStyle::Italic;
+        style
+    }
+
+    pub fn push_link(&mut self) -> &mut TextStyle<'a, Brush> {
+        let style = self.push();
+        style.brush = Brush(peniko::Color::from_rgba8(0, 102, 204, 255));
+        style
+    }
+
+    pub fn push_with_color(&mut self, color: peniko::Color) -> &mut TextStyle<'a, Brush> {
+        let style = self.push();
+        style.brush = Brush(color);
+        style
+    }
+
+    pub fn pop(&mut self) -> TextStyle<'a, Brush> {
+        if self.stack.len() <= 1 {
+            panic!("cannot pop the base style from the stack");
+        }
+
+        self.stack.pop().unwrap()
+    }
+
+    pub fn try_pop(&mut self) -> Option<TextStyle<'a, Brush>> {
+        if self.stack.len() <= 1 {
+            None
+        } else {
+            self.stack.pop()
+        }
+    }
+}
+
+impl Default for StyleStack<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Brush(pub Color);
+
+impl Default for Brush {
+    fn default() -> Self {
+        Brush(Color::BLACK)
+    }
+}
+
+impl From<Color> for Brush {
+    fn from(color: Color) -> Self {
+        Brush(color)
+    }
+}
+
+pub enum ListMarker {
+    Default,
+    Bullet,
+    Number(u32),
+}
+
+#[derive(Clone)]
+pub enum Alignment {
+    Left,
+    Center,
+    Right,
+}
+
+pub struct InlineContent {
+    pub layout: Layout<Brush>,
+    pub links: Vec<Link>,
+    pub code_spans: Vec<(usize, usize)>,
+    pub strikethroughs: Vec<(usize, usize)>,
+    pub images: Vec<Image>,
+}
+
+pub struct Image {
+    pub range: (usize, usize),
+    pub src: String,
+    pub alt: String,
+}
+
+pub struct Link {
+    pub byte_range: (usize, usize),
+    pub url: String,
+}
+
+pub enum BlockKind {
+    Paragraph {
+        content: InlineContent,
+    },
+    Heading {
+        level: u32,
+        content: InlineContent,
+    },
+    CodeBlock {
+        layout: Layout<Brush>,
+    },
+    BlockQuote,
+    ListItem {
+        marker: ListMarker,
+        marker_layout: Option<Layout<Brush>>,
+    },
+    Table {
+        col_alignments: Vec<Alignment>,
+    },
+    TableRow {
+        is_header: bool,
+    },
+    TableCell {
+        content: InlineContent,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub struct LayoutBlock {
+    pub kind: BlockKind,
+    pub range: (usize, usize),
+    pub children: Vec<LayoutBlock>,
+    pub container_frame: Option<Rect>,
+    pub content_frame: Option<Rect>,
+}
+
+pub struct LayoutMetrics {
+    pub paragraph_spacing: f32,
+    pub heading1_spacing: f32,
+    pub heading2_spacing: f32,
+    pub heading3_spacing: f32,
+    pub blockquote_indent: f32,
+    pub list_indent: f32,
+    pub bullet_width: f32,
+    pub number_width_per_digit: f32,
+    pub number_suffix_width: f32,
+    pub list_item_min_height: f32,
+    pub code_block_padding: f32,
+    pub table_cell_padding: f32,
+    pub table_border_width: f32,
+    pub table_row_min_height: f32,
+}
+
+impl Default for LayoutMetrics {
+    fn default() -> Self {
+        Self {
+            paragraph_spacing: 12.0,
+            heading1_spacing: 24.0,
+            heading2_spacing: 20.0,
+            heading3_spacing: 16.0,
+            blockquote_indent: 24.0,
+            list_indent: 24.0,
+            bullet_width: 8.0,
+            number_width_per_digit: 8.0,
+            number_suffix_width: 12.0,
+            list_item_min_height: 20.0,
+            code_block_padding: 12.0,
+            table_cell_padding: 8.0,
+            table_border_width: 1.0,
+            table_row_min_height: 24.0,
+        }
+    }
+}
+
+impl LayoutMetrics {
+    pub fn scaled(&self, s: f32) -> Self {
+        Self {
+            paragraph_spacing: self.paragraph_spacing * s,
+            heading1_spacing: self.heading1_spacing * s,
+            heading2_spacing: self.heading2_spacing * s,
+            heading3_spacing: self.heading3_spacing * s,
+            blockquote_indent: self.blockquote_indent * s,
+            list_indent: self.list_indent * s,
+            bullet_width: self.bullet_width * s,
+            number_width_per_digit: self.number_width_per_digit * s,
+            number_suffix_width: self.number_suffix_width * s,
+            list_item_min_height: self.list_item_min_height * s,
+            code_block_padding: self.code_block_padding * s,
+            table_cell_padding: self.table_cell_padding * s,
+            table_border_width: self.table_border_width * s,
+            table_row_min_height: self.table_row_min_height * s,
+        }
+    }
+}
+
+pub trait Painter {
+    fn push_clip(&mut self, rect: Rect);
+    fn pop_clip(&mut self);
+    fn fill_rect(&mut self, rect: Rect, color: Color);
+    fn stroke_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, color: Color);
+    fn fill_circle(&mut self, x: f32, y: f32, r: f32, color: Color);
+    fn draw_text(&mut self, layout: &parley::Layout<Brush>, x: f32, y: f32);
+}
+
+fn first_baseline(layout: &parley::Layout<Brush>) -> Option<f32> {
+    layout.lines().next().map(|line| line.metrics().baseline)
+}
+
+impl LayoutBlock {
+    fn first_text_baseline_abs(&self, metrics: &LayoutMetrics) -> Option<f32> {
+        let frame = self.container_frame.as_ref()?;
+
+        match &self.kind {
+            BlockKind::Paragraph { content } => {
+                first_baseline(&content.layout).map(|b| frame.y + b)
+            }
+            BlockKind::Heading { content, .. } => {
+                first_baseline(&content.layout).map(|b| frame.y + b)
+            }
+            BlockKind::CodeBlock { layout } => {
+                // code text is drawn at y + padding
+                first_baseline(layout).map(|b| frame.y + metrics.code_block_padding + b)
+            }
+            BlockKind::TableCell { content } => {
+                let pad = metrics.table_cell_padding;
+
+                let inner_h = (frame.height - pad * 2.0).max(0.0);
+                let text_h = content.layout.height();
+                let y0 = frame.y + pad + ((inner_h - text_h) * 0.5).max(0.0);
+
+                first_baseline(&content.layout).map(|b| y0 + b)
+            }
+
+            _ => self
+                .children
+                .iter()
+                .find_map(|c| c.first_text_baseline_abs(metrics)),
+        }
+    }
+
+    pub fn compute_layout(
+        &mut self,
+        x: f32,
+        y: f32,
+        available_width: f32,
+        metrics: &LayoutMetrics,
+    ) -> f32 {
+        let mut frame = Rect {
+            x,
+            y,
+            width: available_width,
+            height: 0.0,
+        };
+        let mut content_frame = frame;
+
+        let total_height = match &mut self.kind {
+            BlockKind::Paragraph { content } => {
+                content.layout.break_all_lines(Some(available_width));
+                let h = content.layout.height();
+                content_frame.height = h;
+                h + metrics.paragraph_spacing
+            }
+
+            BlockKind::Heading { level, content } => {
+                content.layout.break_all_lines(Some(available_width));
+                let h = content.layout.height();
+                content_frame.height = h;
+
+                let spacing = match level {
+                    1 => metrics.heading1_spacing,
+                    2 => metrics.heading2_spacing,
+                    _ => metrics.heading3_spacing,
+                };
+                h + spacing
+            }
+
+            BlockKind::CodeBlock { layout } => {
+                let inner_width = available_width - (metrics.code_block_padding * 2.0);
+                layout.break_all_lines(Some(inner_width.max(0.0)));
+                let h = layout.height() + (metrics.code_block_padding * 2.0);
+
+                content_frame.height = h;
+                h + metrics.paragraph_spacing
+            }
+
+            BlockKind::BlockQuote => {
+                let indent = metrics.blockquote_indent;
+                let inner_width = available_width - indent;
+                let mut child_y = 0.0;
+
+                for child in &mut self.children {
+                    child_y += child.compute_layout(
+                        x + indent,
+                        y + child_y,
+                        inner_width.max(0.0),
+                        metrics,
+                    );
+                }
+
+                content_frame.height = child_y;
+                child_y + metrics.paragraph_spacing
+            }
+
+            BlockKind::ListItem { marker_layout, .. } => {
+                let marker_w = marker_layout.as_ref().map(|l| l.width()).unwrap_or(0.0);
+                let gap = 8.0;
+                let indent = metrics.list_indent.max(marker_w + gap);
+
+                let content_x = x + indent;
+                let inner_width = (available_width - indent).max(0.0);
+
+                let mut child_y = 0.0;
+                for child in &mut self.children {
+                    child_y += child.compute_layout(content_x, y + child_y, inner_width, metrics);
+                }
+
+                let h = child_y.max(metrics.list_item_min_height);
+                content_frame.height = h;
+                h
+            }
+
+            BlockKind::Table { col_alignments } => {
+                let num_cols = col_alignments.len();
+                if num_cols == 0 {
+                    content_frame.height = 0.0;
+                    metrics.paragraph_spacing
+                } else {
+                    // First pass: compute col widths by natural widths
+                    let mut col_widths = vec![0.0f32; num_cols];
+
+                    for row in &mut self.children {
+                        if let BlockKind::TableRow { .. } = &row.kind {
+                            for (col_idx, cell) in row.children.iter_mut().enumerate() {
+                                if col_idx >= num_cols {
+                                    break;
+                                }
+                                if let BlockKind::TableCell { content } = &mut cell.kind {
+                                    content.layout.break_all_lines(Some(10000.0));
+                                    let w =
+                                        content.layout.width() + metrics.table_cell_padding * 2.0;
+                                    col_widths[col_idx] = col_widths[col_idx].max(w);
+                                }
+                            }
+                        }
+                    }
+
+                    let border_total = (num_cols + 1) as f32 * metrics.table_border_width;
+                    let available_for_content = (available_width - border_total).max(0.0);
+                    let total_natural: f32 = col_widths.iter().sum();
+
+                    if total_natural > available_for_content && total_natural > 0.0 {
+                        let scale = available_for_content / total_natural;
+                        for w in &mut col_widths {
+                            *w *= scale;
+                        }
+                    }
+
+                    // Column x positions
+                    let mut col_x_positions = Vec::with_capacity(num_cols);
+                    let mut current_x = x + metrics.table_border_width;
+                    for &w in &col_widths {
+                        col_x_positions.push(current_x);
+                        current_x += w + metrics.table_border_width;
+                    }
+
+                    // Row layout
+                    let mut table_y = y;
+
+                    for row in &mut self.children {
+                        if let BlockKind::TableRow { .. } = &row.kind {
+                            let mut row_height = 0.0f32;
+
+                            for (col_idx, cell) in row.children.iter_mut().enumerate() {
+                                if col_idx >= num_cols {
+                                    break;
+                                }
+                                if let BlockKind::TableCell { content } = &mut cell.kind {
+                                    let cell_w = (col_widths[col_idx]
+                                        - metrics.table_cell_padding * 2.0)
+                                        .max(0.0);
+                                    content.layout.break_all_lines(Some(cell_w));
+                                    let cell_h =
+                                        content.layout.height() + metrics.table_cell_padding * 2.0;
+                                    row_height = row_height.max(cell_h);
+                                }
+                            }
+
+                            row_height = row_height.max(metrics.table_row_min_height);
+
+                            row.container_frame = Some(Rect {
+                                x,
+                                y: table_y,
+                                width: available_width,
+                                height: row_height,
+                            });
+
+                            for (col_idx, cell) in row.children.iter_mut().enumerate() {
+                                if col_idx >= num_cols {
+                                    break;
+                                }
+                                cell.container_frame = Some(Rect {
+                                    x: col_x_positions[col_idx],
+                                    y: table_y,
+                                    width: col_widths[col_idx],
+                                    height: row_height,
+                                });
+                            }
+
+                            table_y += row_height;
+                        }
+                    }
+
+                    let table_h = table_y - y;
+                    content_frame.height = table_h;
+                    table_h + metrics.paragraph_spacing
+                }
+            }
+
+            BlockKind::TableRow { .. } => {
+                content_frame.height = 0.0;
+                0.0
+            }
+
+            BlockKind::TableCell { .. } => {
+                content_frame.height = 0.0;
+                0.0
+            }
+        };
+
+        frame.height = total_height;
+        self.container_frame = Some(frame);
+        self.content_frame = Some(content_frame);
+        total_height
+    }
+
+    pub fn paint(&self, painter: &mut impl Painter, viewport: Rect, metrics: &LayoutMetrics) {
+        let frame = self
+            .container_frame
+            .expect("tried to paint before computing layout!");
+        let content = self
+            .content_frame
+            .expect("tried to paint before computing layout!");
+
+        // viewport culling
+        let frame_x1 = frame.x + frame.width;
+        let frame_y1 = frame.y + frame.height;
+        let vp_x1 = viewport.x + viewport.width;
+        let vp_y1 = viewport.y + viewport.height;
+
+        if frame_x1 < viewport.x || frame.x > vp_x1 || frame_y1 < viewport.y || frame.y > vp_y1 {
+            return;
+        }
+
+        match &self.kind {
+            BlockKind::Paragraph { content: ic } => {
+                painter.draw_text(&ic.layout, content.x, content.y);
+            }
+
+            BlockKind::Heading { content: ic, .. } => {
+                painter.draw_text(&ic.layout, content.x, content.y);
+            }
+
+            BlockKind::CodeBlock { layout } => {
+                // background only for content area (not spacing)
+                let bg = Color::from_rgba8(246, 248, 250, 255);
+                painter.fill_rect(content, bg);
+
+                let pad = metrics.code_block_padding;
+                let inner = Rect {
+                    x: content.x + pad,
+                    y: content.y + pad,
+                    width: (content.width - pad * 2.0).max(0.0),
+                    height: (content.height - pad * 2.0).max(0.0),
+                };
+
+                painter.push_clip(inner);
+                painter.draw_text(layout, inner.x, inner.y);
+                painter.pop_clip();
+            }
+
+            BlockKind::BlockQuote => {
+                // draw quote bar aligned with content height
+                let bar_w = 3.0f32;
+                let indent = metrics.blockquote_indent;
+                let bar_x = content.x + (indent * 0.35).min(indent - bar_w).max(0.0);
+
+                painter.fill_rect(
+                    Rect {
+                        x: bar_x,
+                        y: content.y,
+                        width: bar_w,
+                        height: content.height,
+                    },
+                    Color::from_rgba8(210, 210, 210, 255),
+                );
+
+                for child in &self.children {
+                    child.paint(painter, viewport, metrics);
+                }
+            }
+
+            BlockKind::ListItem {
+                marker,
+                marker_layout,
+            } => {
+                let frame = self.container_frame.expect("layout not computed");
+                let gap = 8.0;
+                let marker_w = marker_layout
+                    .as_ref()
+                    .map(|l| l.full_width())
+                    .unwrap_or(0.0);
+                let indent = metrics.list_indent.max(marker_w + gap);
+                let content_x = frame.x + indent;
+
+                let Some(content_baseline_y) = self.first_text_baseline_abs(metrics) else {
+                    for child in &self.children {
+                        child.paint(painter, viewport, metrics);
+                    }
+                    return;
+                };
+
+                match (marker, marker_layout.as_ref()) {
+                    (ListMarker::Default, _) => {}
+                    (_, None) => {}
+                    (_, Some(ml)) => {
+                        let marker_base = first_baseline(ml).unwrap_or(0.0);
+                        let marker_right = content_x - gap;
+                        let marker_x = marker_right - ml.full_width();
+                        let marker_y = content_baseline_y - marker_base;
+                        painter.draw_text(ml, marker_x, marker_y);
+                    }
+                }
+
+                for child in &self.children {
+                    child.paint(painter, viewport, metrics);
+                }
+            }
+            BlockKind::Table { col_alignments } => {
+                for row in &self.children {
+                    let (is_header, row_frame) = match (&row.kind, row.container_frame) {
+                        (BlockKind::TableRow { is_header }, Some(rf)) => (*is_header, rf),
+                        _ => continue,
+                    };
+
+                    if is_header {
+                        painter.fill_rect(
+                            Rect {
+                                x: content.x,
+                                y: row_frame.y,
+                                width: content.width,
+                                height: row_frame.height,
+                            },
+                            Color::from_rgba8(245, 245, 245, 255),
+                        );
+                    }
+
+                    for (col_idx, cell) in row.children.iter().enumerate() {
+                        let Some(cell_frame) = cell.container_frame else {
+                            continue;
+                        };
+
+                        if let BlockKind::TableCell { content: ic } = &cell.kind {
+                            let pad = metrics.table_cell_padding;
+                            let inner = Rect {
+                                x: cell_frame.x + pad,
+                                y: cell_frame.y + pad,
+                                width: (cell_frame.width - pad * 2.0).max(0.0),
+                                height: (cell_frame.height - pad * 2.0).max(0.0),
+                            };
+
+                            let align = col_alignments.get(col_idx).unwrap_or(&Alignment::Left);
+                            let text_w = ic.layout.width();
+                            let x = match align {
+                                Alignment::Left => inner.x,
+                                Alignment::Center => {
+                                    inner.x + ((inner.width - text_w) * 0.5).max(0.0)
+                                }
+                                Alignment::Right => inner.x + (inner.width - text_w).max(0.0),
+                            };
+
+                            let text_h = ic.layout.height();
+                            let y = inner.y + ((inner.height - text_h) * 0.5).max(0.0);
+
+                            painter.push_clip(cell_frame);
+                            painter.draw_text(&ic.layout, x, y);
+                            painter.pop_clip();
+                        }
+                    }
+                }
+
+                // Borders (based on content rect and first row cell frames)
+                let w = metrics.table_border_width;
+                let c = Color::from_rgba8(210, 210, 210, 255);
+
+                let top = content.y;
+                let bottom = content.y + content.height;
+
+                painter.stroke_line(content.x, top, content.x + content.width, top, w, c);
+
+                for row in &self.children {
+                    if let Some(rf) = row.container_frame {
+                        let y = rf.y + rf.height;
+                        if y >= top && y <= bottom + 0.5 {
+                            painter.stroke_line(content.x, y, content.x + content.width, y, w, c);
+                        }
+                    }
+                }
+
+                if let Some(first_row) = self
+                    .children
+                    .iter()
+                    .find(|r| matches!(r.kind, BlockKind::TableRow { .. }))
+                {
+                    let mut xs = Vec::new();
+                    xs.push(content.x);
+                    for cell in &first_row.children {
+                        if let Some(cf) = cell.container_frame {
+                            xs.push(cf.x + cf.width);
+                        }
+                    }
+                    // ensure right border
+                    if xs.last().copied().unwrap_or(content.x) != content.x + content.width {
+                        xs.push(content.x + content.width);
+                    }
+
+                    for x in xs {
+                        painter.stroke_line(x, top, x, bottom, w, c);
+                    }
+                }
+            }
+
+            BlockKind::TableRow { .. } => {}
+            BlockKind::TableCell { content: ic } => {
+                // Fallback: should normally be painted by Table
+                painter.draw_text(&ic.layout, content.x, content.y);
+            }
         }
     }
 }
 
 pub struct LayoutState {
-    pub roots: Vec<usize>,
-    pub blocks: Vec<BlockLayout>,
-    pub buffers: Vec<Buffer>,
-    pub metrics: Metrics,
-}
-
-#[derive(Debug)]
-pub struct Glyph {
-    pub id: u16,
-    pub x: f32,
-    pub y: f32,
-}
-
-#[derive(Debug)]
-pub struct GlyphRun {
-    pub id: fontdb::ID,
-    pub size: f32,
-    pub color: Color,
-    pub glyphs: Vec<Glyph>,
-}
-
-impl GlyphRun {
-    pub fn from_layout_run(
-        run: &cosmic_text::LayoutRun,
-        y_offset: f32,
-        x_offset: f32,
-    ) -> Vec<Self> {
-        use cosmic_text::Color;
-
-        let mut out: Vec<Self> = Vec::new();
-        let mut curr: Option<(fontdb::ID, f32, Color, Vec<Glyph>)> = None;
-        trace!("converting layout run to glyph run, text: {}", run.text);
-        trace!(
-            "converting layout run to glyph run, position: x: {}, y: {}",
-            x_offset, y_offset
-        );
-        for g in run.glyphs {
-            let color = g.color_opt.unwrap_or(Color::rgba(0, 0, 0, 255));
-            let key = (g.font_id, g.font_size, color);
-
-            match &mut curr {
-                Some((fid, size, col, glyphs)) if (*fid, *size, *col) == key => {
-                    glyphs.push(Glyph {
-                        id: g.glyph_id,
-                        x: g.x + x_offset,
-                        y: g.y + run.line_y + y_offset,
-                    });
-                }
-                Some((fid, size, col, glyphs)) => {
-                    out.push(GlyphRun {
-                        id: *fid,
-                        size: *size,
-                        color: *col,
-                        glyphs: std::mem::take(glyphs),
-                    });
-                    *fid = key.0;
-                    *size = key.1;
-                    *col = key.2;
-                    glyphs.push(Glyph {
-                        id: g.glyph_id,
-                        x: g.x + x_offset,
-                        y: g.y + run.line_y + y_offset,
-                    });
-                }
-                None => {
-                    curr = Some((
-                        key.0,
-                        key.1,
-                        key.2,
-                        vec![Glyph {
-                            id: g.glyph_id,
-                            x: g.x + x_offset,
-                            y: g.y + run.line_y + y_offset,
-                        }],
-                    ));
-                }
-            }
-        }
-
-        if let Some((fid, size, col, glyphs)) = curr {
-            out.push(GlyphRun {
-                id: fid,
-                size,
-                color: col,
-                glyphs,
-            });
-        }
-        out
-    }
-}
-
-#[derive(Debug)]
-pub enum DrawCmd {
-    GlyphRun(GlyphRun),
-    FillCircle {
-        x: f32,
-        y: f32,
-        r: f32,
-        color: Color,
-    },
-    Line {
-        x_start: f32,
-        y_start: f32,
-        x_end: f32,
-        y_end: f32,
-        width: f32,
-        color: Color,
-    },
-    FillRect {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        color: Color,
-    },
+    pub root_blocks: Vec<LayoutBlock>,
+    pub height: f32,
+    metrics: LayoutMetrics,
 }
 
 impl DocumentState {
@@ -186,7 +750,7 @@ impl DocumentState {
                     if byte >= len {
                         &[]
                     } else {
-                        let (chunk, chunk_byte_start, _, _) = source.chunk_at_byte(byte);
+                        let (_, chunk_byte_start, _, _) = source.chunk_at_byte(byte);
                         let start = byte - chunk_byte_start;
                         &source.chunk_at_byte(byte).0.as_bytes()[start..]
                     }
@@ -234,7 +798,7 @@ impl DocumentState {
                         if byte >= len {
                             &[]
                         } else {
-                            let (chunk, chunk_byte_start, _, _) = source.chunk_at_byte(byte);
+                            let (_, chunk_byte_start, _, _) = source.chunk_at_byte(byte);
                             let start = byte - chunk_byte_start;
                             &source.chunk_at_byte(byte).0.as_bytes()[start..]
                         }
@@ -309,262 +873,221 @@ impl DocumentState {
     }
 
     fn layout_inline_node(
-        &mut self,
-        attrs: &AttrStack,
+        &self,
         range: &Range,
-        font_system: &mut FontSystem,
-    ) -> (Buffer, Vec<(usize, usize)>, Vec<(usize, usize, String)>) {
+        style: &TextStyle<Brush>,
+        fcx: &mut parley::FontContext,
+        lcx: &mut LayoutContext<Brush>,
+        display_scale: f32,
+    ) -> InlineContent {
+        // Parley layout stuff
+        let mut builder = lcx.tree_builder(fcx, display_scale, true, style);
+        let bold_style = StyleProperty::FontWeight(FontWeight::BOLD);
+        let italic_style = StyleProperty::FontStyle(FontStyle::Italic);
+        let monospace_style: StyleProperty<_> = GenericFamily::Monospace.into();
+        let link_style: StyleProperty<_> =
+            StyleProperty::Brush(Brush(Color::from_rgba8(0, 102, 204, 255)));
+
         trace!(
             "laying out slice: {:?}",
             self.source
                 .byte_slice(range.start_byte..range.end_byte)
                 .as_str()
         );
-        let mut attr_stack = attrs.clone();
-        let inline_roots = self.inline_trees_in_range(range);
-        let mut spans: Vec<(&str, Attrs)> = Vec::new();
-        let default_attrs = attr_stack.last().unwrap().clone();
-        let mut code_span_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut link_ranges: Vec<(usize, usize, String)> = Vec::new();
-        let mut buffer_byte_offset = 0usize; // Track current position in the buffer being built
-        let mut layout_inline = |tree: &Tree,
-                                 code_ranges: &mut Vec<(usize, usize)>,
-                                 link_ranges: &mut Vec<(usize, usize, String)>,
-                                 buffer_offset: &mut usize| {
-            trace!("laying out inline tree");
-            let mut entering = true;
-            let mut cursor = tree.walk();
-            let mut span_start = cursor.node().range().start_byte;
-            let mut active_link: Option<(usize, String)> = None; // Track (start_offset, url) for the current link
-            loop {
-                let node = cursor.node();
-                trace!("visiting inline node: {:?}, entering={}", node, entering);
-                if entering {
-                    match node.kind() {
-                        "emphasis" | "strong_emphasis" => {
-                            let is_strong = node.kind() == "strong_emphasis";
-                            let delim_len = if is_strong { 2 } else { 1 };
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().start_byte;
-                            let slice = self.source.byte_slice(span_start..span_stop);
-                            for chunk in slice.chunks() {
-                                *buffer_offset += chunk.len();
-                                spans.push((chunk, curr_attrs.clone()));
-                            }
-                            let new_attrs = if is_strong {
-                                attr_stack
-                                    .last()
-                                    .unwrap()
-                                    .clone()
-                                    .weight(cosmic_text::Weight::BOLD)
-                            } else {
-                                attr_stack
-                                    .last()
-                                    .unwrap()
-                                    .clone()
-                                    .style(cosmic_text::Style::Italic)
-                            };
-                            attr_stack.push(new_attrs);
-                            span_start = node.range().start_byte + delim_len;
-                        }
-                        "code_span" => {
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().start_byte;
-                            let slice = self.source.byte_slice(span_start..span_stop);
-                            for chunk in slice.chunks() {
-                                *buffer_offset += chunk.len();
-                                spans.push((chunk, curr_attrs.clone()));
-                            }
-                            let new_attrs = attr_stack
-                                .last()
-                                .unwrap()
-                                .clone()
-                                .family(cosmic_text::Family::Monospace);
-                            attr_stack.push(new_attrs);
-                            let code_start_source = node.range().start_byte + 1; // Skip opening backtick
-                            let code_end_source = node.range().end_byte - 1; // Skip closing backtick
-                            // Record the buffer position where this code span will start
-                            let code_start_buffer = *buffer_offset;
-                            let code_length = code_end_source - code_start_source;
-                            let code_end_buffer = code_start_buffer + code_length;
-                            code_ranges.push((code_start_buffer, code_end_buffer));
-                            span_start = code_start_source;
-                        }
-                        "inline_link" => {
-                            // Output text before the link
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().start_byte;
-                            let slice = self.source.byte_slice(span_start..span_stop);
-                            for chunk in slice.chunks() {
-                                *buffer_offset += chunk.len();
-                                spans.push((chunk, curr_attrs.clone()));
-                            }
 
-                            // Extract the URL from link_destination child
-                            let mut link_url = String::new();
-                            let mut child_cursor = node.walk();
-                            if child_cursor.goto_first_child() {
-                                loop {
-                                    if child_cursor.node().kind() == "link_destination" {
-                                        let dest_range = child_cursor.node().range();
-                                        link_url = self
-                                            .source
-                                            .byte_slice(dest_range.start_byte..dest_range.end_byte)
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        break;
-                                    }
-                                    if !child_cursor.goto_next_sibling() {
-                                        break;
-                                    }
-                                }
-                            }
+        // each block should only have one inline tree
+        let inline_root = self.inline_trees_in_range(range);
+        assert!(inline_root.len() == 1);
+        let tree = inline_root[0];
 
-                            // Apply blue color for links and push to attr stack
-                            // This way child nodes (including formatted text) will inherit the blue color
-                            let link_attrs = attr_stack
-                                .last()
-                                .unwrap()
-                                .clone()
-                                .color(cosmic_text::Color::rgba(0, 102, 204, 255));
-                            attr_stack.push(link_attrs);
+        let mut links: Vec<Link> = Vec::new();
+        let mut code_spans: Vec<(usize, usize)> = Vec::new();
+        let strikethroughs: Vec<(usize, usize)> = Vec::new();
+        let images: Vec<Image> = Vec::new();
 
-                            // Track the link start position and URL
-                            active_link = Some((*buffer_offset, link_url));
+        trace!("laying out inline tree");
+        let mut entering = true;
+        let mut cursor = tree.walk();
+        let mut span_start = cursor.node().range().start_byte;
+        loop {
+            let node = cursor.node();
+            trace!("visiting inline node: {:?}, entering={}", node, entering);
+            if entering {
+                match node.kind() {
+                    "emphasis" | "strong_emphasis" => {
+                        let is_strong = node.kind() == "strong_emphasis";
+                        let delim_len = if is_strong { 2 } else { 1 };
+                        let span_stop = node.range().start_byte;
 
-                            // Skip past the opening "["
-                            span_start = node.range().start_byte + 1;
+                        let slice = self.source.byte_slice(span_start..span_stop);
+                        for chunk in slice.chunks() {
+                            builder.push_text(chunk);
                         }
-                        "[" | "]" | "(" | ")" => {
-                            // Skip link syntax tokens (brackets and parens)
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().start_byte;
-                            if span_stop > span_start {
-                                let slice = self.source.byte_slice(span_start..span_stop);
-                                for chunk in slice.chunks() {
-                                    *buffer_offset += chunk.len();
-                                    spans.push((chunk, curr_attrs.clone()));
-                                }
-                            }
-                            span_start = node.range().end_byte;
+
+                        if is_strong {
+                            builder.push_style_modification_span(&[bold_style.clone()]);
+                        } else {
+                            builder.push_style_modification_span(&[italic_style.clone()]);
+                        };
+
+                        span_start = node.range().start_byte + delim_len;
+                    }
+                    "code_span" => {
+                        let span_stop = node.range().start_byte;
+                        let slice = self.source.byte_slice(span_start..span_stop);
+                        for chunk in slice.chunks() {
+                            builder.push_text(chunk);
                         }
-                        "link_destination" => {
-                            // Skip the URL entirely
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().start_byte;
-                            if span_stop > span_start {
-                                let slice = self.source.byte_slice(span_start..span_stop);
-                                for chunk in slice.chunks() {
-                                    *buffer_offset += chunk.len();
-                                    spans.push((chunk, curr_attrs.clone()));
-                                }
-                            }
-                            span_start = node.range().end_byte;
+                        builder.push_style_modification_span(&[monospace_style.clone()]);
+                        span_start = node.range().start_byte + 1;
+                        let span_stop = node.range().end_byte - 1;
+                        code_spans.push((span_start, span_stop));
+                    }
+                    "inline_link" => {
+                        // Output text before the link
+                        let span_stop = node.range().start_byte;
+                        let slice = self.source.byte_slice(span_start..span_stop);
+                        for chunk in slice.chunks() {
+                            builder.push_text(chunk);
                         }
-                        ">" => {
-                            // Block quote continuation marker - output text before it, then skip it and any following space
-                            let curr_attrs = attr_stack.last().unwrap().clone();
-                            let span_stop = node.range().start_byte;
-                            if span_stop > span_start {
-                                let slice = self.source.byte_slice(span_start..span_stop);
-                                for chunk in slice.chunks() {
-                                    *buffer_offset += chunk.len();
-                                    spans.push((chunk, curr_attrs.clone()));
+
+                        builder.push_style_modification_span(&[link_style.clone()]);
+
+                        // Extract the URL from link_destination child
+                        let mut link_url = String::new();
+                        let mut child_cursor = node.walk();
+                        if child_cursor.goto_first_child() {
+                            loop {
+                                if child_cursor.node().kind() == "link_destination" {
+                                    let dest_range = child_cursor.node().range();
+                                    link_url = self
+                                        .source
+                                        .byte_slice(dest_range.start_byte..dest_range.end_byte)
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    break;
                                 }
-                            }
-                            // Skip the ">" and any following whitespace (typically "> ")
-                            let mut skip_end = node.range().end_byte;
-                            while skip_end < range.end_byte {
-                                if let Some(ch) =
-                                    self.source.get_char(self.source.byte_to_char(skip_end))
-                                {
-                                    if ch == ' ' || ch == '\t' {
-                                        skip_end += 1;
-                                    } else {
-                                        break;
-                                    }
-                                } else {
+                                if !child_cursor.goto_next_sibling() {
                                     break;
                                 }
                             }
-                            span_start = skip_end;
                         }
-                        _ => {}
+
+                        // Skip the opening and closing braces
+                        span_start = node.range().start_byte + 1;
+                        let span_stop = node.range().end_byte - 1;
+                        links.push(Link {
+                            byte_range: (span_start, span_stop),
+                            url: link_url,
+                        });
                     }
-                    if !cursor.goto_first_child() {
-                        entering = false;
-                    }
-                } else {
-                    let mut terminate_node_at_offset = |offset: usize, pop: bool| {
-                        let curr_attrs = attr_stack.last().unwrap().clone();
-                        let span_stop = node.range().end_byte - offset;
-                        let slice = self.source.byte_slice(span_start..span_stop);
-                        for chunk in slice.chunks() {
-                            *buffer_offset += chunk.len();
-                            spans.push((chunk, curr_attrs.clone()));
-                        }
-                        if pop {
-                            attr_stack.pop();
-                        }
-                        node.range().end_byte
-                    };
-                    match node.kind() {
-                        "strong_emphasis" => {
-                            span_start = terminate_node_at_offset(2, true);
-                        }
-                        "emphasis" => {
-                            span_start = terminate_node_at_offset(1, true);
-                        }
-                        "code_span" => {
-                            span_start = terminate_node_at_offset(1, true); // Skip closing backtick
-                        }
-                        "inline_link" => {
-                            // Take the active link and record the range
-                            if let Some((link_start, url)) = active_link.take() {
-                                link_ranges.push((link_start, *buffer_offset, url));
+                    "[" | "]" | "(" | ")" => {
+                        // Skip link syntax tokens (brackets and parens)
+                        let span_stop = node.range().start_byte;
+                        if span_stop > span_start {
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            for chunk in slice.chunks() {
+                                builder.push_text(chunk);
                             }
-                            // Pop the blue color attrs
-                            attr_stack.pop();
-                            // Skip past "](...)" to the end of the link
-                            span_start = node.range().end_byte;
                         }
-                        "inline" => {
-                            span_start = terminate_node_at_offset(0, false);
+                        span_start = node.range().end_byte;
+                    }
+                    "link_destination" => {
+                        // Skip the URL entirely
+                        let span_stop = node.range().start_byte;
+                        if span_stop > span_start {
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            for chunk in slice.chunks() {
+                                builder.push_text(chunk);
+                            }
                         }
-                        _ => {}
+                        span_start = node.range().end_byte;
                     }
-                    if cursor.goto_next_sibling() {
-                        entering = true;
-                        continue;
-                    } else if cursor.goto_parent() {
-                        entering = false;
-                        continue;
-                    } else {
-                        break;
+                    ">" => {
+                        // Block quote continuation marker - output text before it, then skip it and any following space
+                        let span_stop = node.range().start_byte;
+                        if span_stop > span_start {
+                            let slice = self.source.byte_slice(span_start..span_stop);
+                            for chunk in slice.chunks() {
+                                builder.push_text(chunk);
+                            }
+                        }
+                        // Skip the ">" and any following whitespace (typically "> ")
+                        let mut skip_end = node.range().end_byte;
+                        while skip_end < range.end_byte {
+                            if let Some(ch) =
+                                self.source.get_char(self.source.byte_to_char(skip_end))
+                            {
+                                if ch == ' ' || ch == '\t' {
+                                    skip_end += 1;
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        span_start = skip_end;
                     }
+                    _ => {}
+                }
+                if !cursor.goto_first_child() {
+                    entering = false;
+                }
+            } else {
+                let mut terminate_node_at_offset = |offset: usize, pop: bool| {
+                    let span_stop = node.range().end_byte - offset;
+                    let slice = self.source.byte_slice(span_start..span_stop);
+                    for chunk in slice.chunks() {
+                        builder.push_text(chunk);
+                    }
+                    if pop {
+                        builder.pop_style_span();
+                    }
+                    node.range().end_byte
+                };
+                match node.kind() {
+                    "strong_emphasis" => {
+                        span_start = terminate_node_at_offset(2, true);
+                    }
+                    "emphasis" => {
+                        span_start = terminate_node_at_offset(1, true);
+                    }
+                    "code_span" => {
+                        span_start = terminate_node_at_offset(1, true); // Skip closing backtick
+                    }
+                    "inline_link" => {
+                        // Pop the blue color attrs
+                        builder.pop_style_span();
+                        // Skip past "](...)" to the end of the link
+                        span_start = node.range().end_byte;
+                    }
+                    "inline" => {
+                        span_start = terminate_node_at_offset(0, false);
+                    }
+                    _ => {}
+                }
+                if cursor.goto_next_sibling() {
+                    entering = true;
+                    continue;
+                } else if cursor.goto_parent() {
+                    entering = false;
+                    continue;
+                } else {
+                    break;
                 }
             }
-        };
+        }
 
-        inline_roots.iter().for_each(|tree| {
-            layout_inline(
-                tree,
-                &mut code_span_ranges,
-                &mut link_ranges,
-                &mut buffer_byte_offset,
-            )
-        });
-        let mut buffer = Buffer::new(font_system, self.base_metrics);
-        buffer.set_rich_text(
-            font_system,
-            spans,
-            &default_attrs,
-            cosmic_text::Shaping::Advanced,
-            None,
-        );
-        buffer.shape_until_scroll(font_system, false);
-        (buffer, code_span_ranges, link_ranges)
+        let (layout, _) = builder.build();
+        InlineContent {
+            layout,
+            links,
+            code_spans,
+            strikethroughs,
+            images,
+        }
     }
 
     fn inline_trees_in_range(&self, range: &Range) -> Vec<&Tree> {
@@ -575,31 +1098,35 @@ impl DocumentState {
             .collect()
     }
 
-    fn inline_tree_indices_in_range(&self, range: &Range) -> Vec<usize> {
-        self.inl_trees
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (r, _))| {
-                if range.start_byte <= r.start_byte && range.end_byte >= r.end_byte {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect()
+    fn build_marker_layout(
+        &self,
+        text: &str,
+        style: &TextStyle<Brush>,
+        fcx: &mut parley::FontContext,
+        lcx: &mut parley::LayoutContext<Brush>,
+        display_scale: f32,
+    ) -> parley::Layout<Brush> {
+        let mut tb = lcx.tree_builder(fcx, display_scale, true, style);
+        tb.push_text(text);
+        let (layout, _) = tb.build();
+        layout
     }
 
-    pub fn layout(&mut self, font_system: &mut FontSystem) -> LayoutState {
-        let mut blocks = Vec::new();
-        let mut curr_blk_id: Option<usize> = None;
-        let mut inline_tree_ranges: Vec<(usize, AttrStack, Range)> = Vec::new(); // (block_id, attr_stack, range)
-        let mut marker_texts: Vec<(usize, String)> = Vec::new(); // (block_id, marker_text)
-        let mut code_blocks: Vec<(usize, String)> = Vec::new(); // (block_id, code_content)
+    pub fn layout(
+        &mut self,
+        fcx: &mut parley::FontContext,
+        lcx: &mut LayoutContext<Brush>,
+        width: f32,
+        display_scale: f32,
+    ) -> LayoutState {
+        let metrics = LayoutMetrics::default().scaled(display_scale);
         let mut cursor = self.blk_tree.walk();
         let mut entering = true;
-        let mut roots = Vec::new();
-        let mut attr_stack = AttrStack::new();
-        attr_stack.push(Attrs::new().metrics(self.base_metrics));
+        let mut style_stack = StyleStack::new();
+        let mut block_stack: Vec<LayoutBlock> = vec![];
+        let mut roots: Vec<LayoutBlock> = vec![];
+        let mut height = 0.0;
+
         loop {
             let node = cursor.node();
             trace!("visiting block node: {:?}, entering={}", node, entering);
@@ -607,140 +1134,155 @@ impl DocumentState {
                 match node.kind() {
                     "atx_heading" => {
                         let level = self.extract_atx_heading_level(&mut cursor);
-                        let size = match level {
-                            1 => 32.0,
-                            2 => 28.0,
-                            3 => 24.0,
-                            4 => 20.0,
-                            _ => 16.0,
+                        let style = style_stack.push_heading(level);
+                        let content =
+                            self.layout_inline_node(&node.range(), style, fcx, lcx, display_scale);
+                        style_stack.pop();
+                        let mut block = LayoutBlock {
+                            kind: BlockKind::Heading { level, content },
+                            children: vec![],
+                            range: (node.range().start_byte, node.range().end_byte),
+                            container_frame: None,
+                            content_frame: None,
                         };
-                        let metrics = Metrics::new(size, size);
-                        let attrs = Attrs::new()
-                            .metrics(metrics)
-                            .weight(cosmic_text::Weight::SEMIBOLD);
-                        attr_stack.push(attrs);
-                        blocks.push(BlockLayout {
-                            decorators: Vec::new(),
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
+
+                        if let Some(parent) = block_stack.last_mut() {
+                            parent.children.push(block);
                         } else {
-                            roots.push(next_blk_id);
+                            height += block.compute_layout(0.0, height, width, &metrics);
+                            roots.push(block);
                         }
-                        curr_blk_id = Some(next_blk_id);
                     }
-                    "block_quote" => {
-                        blocks.push(BlockLayout {
-                            decorators: vec![Decorator::BlockQuote],
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
+                    "paragraph" => {
+                        let style = style_stack.current();
+                        let content =
+                            self.layout_inline_node(&node.range(), style, fcx, lcx, display_scale);
+                        let mut block = LayoutBlock {
+                            kind: BlockKind::Paragraph { content },
+                            range: (node.range().start_byte, node.range().end_byte),
+                            children: Vec::new(),
+                            container_frame: None,
+                            content_frame: None,
+                        };
+
+                        if let Some(parent) = block_stack.last_mut() {
+                            parent.children.push(block);
                         } else {
-                            roots.push(next_blk_id);
+                            height += block.compute_layout(0.0, height, width, &metrics);
+                            roots.push(block);
                         }
-                        curr_blk_id = Some(next_blk_id);
                     }
+
                     "fenced_code_block" => {
                         let code_content = self.extract_fenced_code_content(&mut cursor);
-                        blocks.push(BlockLayout {
-                            decorators: vec![Decorator::CodeBlock],
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        code_blocks.push((next_blk_id, code_content));
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
+                        let mut builder =
+                            lcx.ranged_builder(fcx, code_content.as_str(), display_scale, true);
+                        builder
+                            .push_default(StyleProperty::FontSize(style_stack.current().font_size));
+                        builder.push_default(FontStack::from(GenericFamily::Monospace));
+                        let code_layout = builder.build(code_content.as_str());
+                        let mut block = LayoutBlock {
+                            kind: BlockKind::CodeBlock {
+                                layout: code_layout,
+                            },
+                            range: (node.range().start_byte, node.range().end_byte),
+                            children: vec![],
+                            container_frame: None,
+                            content_frame: None,
+                        };
+
+                        if let Some(parent) = block_stack.last_mut() {
+                            parent.children.push(block);
                         } else {
-                            roots.push(next_blk_id);
+                            height += block.compute_layout(0.0, height, width, &metrics);
+                            roots.push(block);
                         }
-                        curr_blk_id = Some(next_blk_id);
                     }
                     "indented_code_block" => {
                         let code_content = self.extract_indented_code_content(&mut cursor);
-                        blocks.push(BlockLayout {
-                            decorators: vec![Decorator::CodeBlock],
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        code_blocks.push((next_blk_id, code_content));
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
+                        let mut builder =
+                            lcx.ranged_builder(fcx, code_content.as_str(), display_scale, true);
+                        builder
+                            .push_default(StyleProperty::FontSize(style_stack.current().font_size));
+                        builder.push_default(FontStack::from(GenericFamily::Monospace));
+                        let code_layout = builder.build(code_content.as_str());
+                        let mut block = LayoutBlock {
+                            kind: BlockKind::CodeBlock {
+                                layout: code_layout,
+                            },
+                            range: (node.range().start_byte, node.range().end_byte),
+                            children: vec![],
+                            container_frame: None,
+                            content_frame: None,
+                        };
+                        if let Some(parent) = block_stack.last_mut() {
+                            parent.children.push(block);
                         } else {
-                            roots.push(next_blk_id);
+                            height += block.compute_layout(0.0, height, width, &metrics);
+                            roots.push(block);
                         }
-                        curr_blk_id = Some(next_blk_id);
                     }
-                    "paragraph" => {
-                        blocks.push(BlockLayout {
-                            decorators: Vec::new(),
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
-                        } else {
-                            roots.push(next_blk_id);
-                        }
-                        curr_blk_id = Some(next_blk_id);
-                    }
-                    "inline" => {
-                        let block_id = curr_blk_id.expect("current block is none!");
-                        inline_tree_ranges.push((
-                            block_id,
-                            attr_stack.clone(),
-                            node.range().clone(),
-                        ));
-                        let buffer_id = inline_tree_ranges.len() - 1;
-                        if blocks[block_id].buffer_id.replace(buffer_id).is_some() {
-                            panic!("buffer id for block id {:?} is already set!", curr_blk_id);
-                        }
+                    "block_quote" => {
+                        let block = LayoutBlock {
+                            kind: BlockKind::BlockQuote,
+                            range: (node.range().start_byte, node.range().end_byte),
+                            children: Vec::new(),
+                            container_frame: None,
+                            content_frame: None,
+                        };
+                        block_stack.push(block);
                     }
                     "list_item" => {
-                        blocks.push(BlockLayout {
-                            decorators: Vec::new(),
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
-                        } else {
-                            roots.push(next_blk_id);
-                        }
-                        curr_blk_id = Some(next_blk_id);
+                        let block = LayoutBlock {
+                            kind: BlockKind::ListItem {
+                                marker: ListMarker::Default,
+                                marker_layout: None,
+                            },
+                            range: (node.range().start_byte, node.range().end_byte),
+                            children: vec![],
+                            content_frame: None,
+                            container_frame: None,
+                        };
+                        block_stack.push(block);
                     }
-                    "list_marker_minus" => {
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].decorators.push(Decorator::Bullet);
-                        }
+                    "list_marker_minus" | "list_marker_plus" | "list_marker_star" => {
+                        let style = style_stack.current();
+                        let block = block_stack
+                            .last_mut()
+                            .expect("list marker can't be a root node!");
+                        block.kind = BlockKind::ListItem {
+                            marker: ListMarker::Bullet,
+                            marker_layout: Some(self.build_marker_layout(
+                                "•",
+                                style,
+                                fcx,
+                                lcx,
+                                display_scale,
+                            )),
+                        };
                     }
-                    "list_marker_dot" => {
-                        if let Some(id) = curr_blk_id {
-                            let range = node.range();
-                            let marker_text = self
-                                .source
-                                .byte_slice(range.start_byte..range.end_byte)
-                                .as_str()
-                                .unwrap_or("1.");
-                            // Extract just the number part (e.g., "1. " -> "1.")
-                            let number_text = marker_text.trim_end().to_string();
-                            marker_texts.push((id, number_text));
-                        }
+                    "list_marker_dot" | "parenthesis" => {
+                        let style = style_stack.current();
+                        let block = block_stack
+                            .last_mut()
+                            .expect("list marker can't be a root node!");
+                        let range = node.range();
+                        let marker_text = self
+                            .source
+                            .byte_slice(range.start_byte..range.end_byte - 2)
+                            .as_str()
+                            .unwrap_or("1");
+                        let number = marker_text.parse::<u32>().unwrap();
+                        block.kind = BlockKind::ListItem {
+                            marker: ListMarker::Number(number),
+                            marker_layout: Some(self.build_marker_layout(
+                                &format!("{number}."),
+                                style,
+                                fcx,
+                                lcx,
+                                display_scale,
+                            )),
+                        };
                     }
                     "pipe_table" => {
                         // Count columns by looking at the first row's cells
@@ -767,85 +1309,54 @@ impl DocumentState {
                             }
                             count
                         };
-                        blocks.push(BlockLayout {
-                            decorators: vec![Decorator::Table { col_count }],
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
-                        } else {
-                            roots.push(next_blk_id);
-                        }
-                        curr_blk_id = Some(next_blk_id);
+
+                        let block = LayoutBlock {
+                            kind: BlockKind::Table {
+                                col_alignments: vec![Alignment::Center; col_count],
+                            },
+                            range: (node.range().start_byte, node.range().end_byte),
+                            children: vec![],
+                            container_frame: None,
+                            content_frame: None,
+                        };
+                        block_stack.push(block);
                     }
                     "pipe_table_header" => {
-                        // Header row - create with is_header=true
-                        blocks.push(BlockLayout {
-                            decorators: vec![Decorator::TableRow { is_header: true }],
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
-                        } else {
-                            roots.push(next_blk_id);
-                        }
-                        curr_blk_id = Some(next_blk_id);
-                    }
-                    "pipe_table_delimiter_row" => {
-                        // Skip delimiter rows entirely - don't create a block
+                        let block = LayoutBlock {
+                            kind: BlockKind::TableRow { is_header: true },
+                            range: (node.range().start_byte, node.range().end_byte),
+                            children: vec![],
+                            container_frame: None,
+                            content_frame: None,
+                        };
+                        block_stack.push(block);
                     }
                     "pipe_table_row" => {
-                        // Data rows - create with is_header=false
-                        blocks.push(BlockLayout {
-                            decorators: vec![Decorator::TableRow { is_header: false }],
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
-                        } else {
-                            roots.push(next_blk_id);
-                        }
-                        curr_blk_id = Some(next_blk_id);
+                        let block = LayoutBlock {
+                            kind: BlockKind::TableRow { is_header: false },
+                            range: (node.range().start_byte, node.range().end_byte),
+                            children: vec![],
+                            container_frame: None,
+                            content_frame: None,
+                        };
+                        block_stack.push(block);
                     }
                     "pipe_table_cell" => {
-                        // Get column index based on position in row
-                        let col_index = if let Some(row_id) = curr_blk_id {
-                            blocks[row_id].child_ids.len()
-                        } else {
-                            0
+                        let style = style_stack.current();
+                        let content =
+                            self.layout_inline_node(&node.range(), style, fcx, lcx, display_scale);
+                        let block = LayoutBlock {
+                            kind: BlockKind::TableCell { content },
+                            range: (node.range().start_byte, node.range().end_byte),
+                            children: vec![],
+                            container_frame: None,
+                            content_frame: None,
                         };
-
-                        blocks.push(BlockLayout {
-                            decorators: vec![Decorator::TableCell { col_index }],
-                            parent_id: curr_blk_id,
-                            child_ids: Vec::new(),
-                            buffer_id: None,
-                        });
-                        let next_blk_id = blocks.len() - 1;
-                        if let Some(id) = curr_blk_id {
-                            blocks[id].child_ids.push(next_blk_id);
-                        } else {
-                            roots.push(next_blk_id);
-                        }
-                        curr_blk_id = Some(next_blk_id);
-
-                        // Now handle the inline content for this cell
-                        inline_tree_ranges.push((
-                            next_blk_id,
-                            attr_stack.clone(),
-                            node.range().clone(),
-                        ));
-                        let buffer_id = inline_tree_ranges.len() - 1;
-                        blocks[next_blk_id].buffer_id = Some(buffer_id);
+                        block_stack
+                            .last_mut()
+                            .expect("table cell can't be a root")
+                            .children
+                            .push(block);
                     }
                     _ => {}
                 };
@@ -857,44 +1368,15 @@ impl DocumentState {
                 }
             } else {
                 match node.kind() {
-                    "atx_heading" => {
-                        let _ = attr_stack.pop();
-                        curr_blk_id =
-                            blocks[curr_blk_id.expect("current block id is none!")].parent_id;
-                    }
-                    "list_item"
-                    | "paragraph"
-                    | "block_quote"
-                    | "fenced_code_block"
-                    | "indented_code_block" => {
-                        curr_blk_id = blocks[curr_blk_id.expect("current block is none!")].parent_id
-                    }
-                    "pipe_table" => {
-                        curr_blk_id =
-                            blocks[curr_blk_id.expect("current block is none!")].parent_id;
-                    }
-                    "pipe_table_header" | "pipe_table_row" => {
-                        // Pop back to the table
-                        if let Some(id) = curr_blk_id {
-                            if blocks[id]
-                                .decorators
-                                .iter()
-                                .any(|d| matches!(d, Decorator::TableRow { .. }))
-                            {
-                                curr_blk_id = blocks[id].parent_id;
-                            }
-                        }
-                    }
-                    "pipe_table_cell" => {
-                        // Pop back to the row
-                        if let Some(id) = curr_blk_id {
-                            if blocks[id]
-                                .decorators
-                                .iter()
-                                .any(|d| matches!(d, Decorator::TableCell { .. }))
-                            {
-                                curr_blk_id = blocks[id].parent_id;
-                            }
+                    "block_quote" | "list_item" | "pipe_table" | "pipe_table_header"
+                    | "pipe_table_row" => {
+                        let mut block =
+                            block_stack.pop().expect("block stack should not be empty!");
+                        if let Some(parent) = block_stack.last_mut() {
+                            parent.children.push(block);
+                        } else {
+                            height += block.compute_layout(0.0, height, width, &metrics);
+                            roots.push(block);
                         }
                     }
                     _ => {}
@@ -913,503 +1395,39 @@ impl DocumentState {
         }
         drop(cursor);
 
-        // Create inline buffers first (keeps existing buffer_id references valid)
-        let mut buffers: Vec<Buffer> = Vec::new();
-        for (block_id, attr_stack, range) in &inline_tree_ranges {
-            let (buffer, code_span_ranges, link_ranges) =
-                self.layout_inline_node(attr_stack, range, font_system);
-            buffers.push(buffer);
-            // Add CodeSpan decorators to the block for each inline code span
-            for (start, end) in code_span_ranges {
-                blocks[*block_id]
-                    .decorators
-                    .push(Decorator::CodeSpan(start, end));
-            }
-            // Add Link decorators to the block for each link
-            for (start, end, url) in link_ranges {
-                blocks[*block_id]
-                    .decorators
-                    .push(Decorator::Link(start, end, url));
-            }
-        }
-
-        // Create marker buffers and update decorators with buffer IDs
-        for (block_id, marker_text) in marker_texts {
-            let mut buffer = Buffer::new(font_system, self.base_metrics);
-            buffer.set_text(
-                font_system,
-                &marker_text,
-                &Attrs::new(),
-                cosmic_text::Shaping::Advanced,
-            );
-            buffer.shape_until_scroll(font_system, false);
-            let buffer_id = buffers.len();
-            buffers.push(buffer);
-            blocks[block_id]
-                .decorators
-                .push(Decorator::NumberedItem(buffer_id));
-        }
-
-        // Create code block buffers and update blocks with buffer IDs
-        for (block_id, code_content) in code_blocks {
-            let attrs = Attrs::new().family(cosmic_text::Family::Monospace);
-            let mut buffer = Buffer::new(font_system, self.base_metrics);
-            buffer.set_text(
-                font_system,
-                &code_content,
-                &attrs,
-                cosmic_text::Shaping::Advanced,
-            );
-            buffer.shape_until_scroll(font_system, false);
-            let buffer_id = buffers.len();
-            buffers.push(buffer);
-            blocks[block_id].buffer_id = Some(buffer_id);
-        }
-
         LayoutState {
-            roots,
-            blocks,
-            buffers,
-            metrics: self.base_metrics,
+            root_blocks: roots,
+            height,
+            metrics,
         }
     }
 }
 
+fn block_top(b: &LayoutBlock) -> f32 {
+    b.container_frame.as_ref().expect("layout not computed").y
+}
+
+fn block_bottom(b: &LayoutBlock) -> f32 {
+    let f = b.container_frame.as_ref().expect("layout not compuated");
+    f.y + f.height
+}
+
+fn visible_roots(roots: &[LayoutBlock], y0: f32, y1: f32) -> impl Iterator<Item = &LayoutBlock> {
+    let start = roots.partition_point(|b| block_bottom(b) < y0);
+    roots[start..]
+        .iter()
+        .take_while(move |b| block_top(b) <= y1)
+}
+
 impl LayoutState {
-    pub fn draw<DrawFn>(&self, f: &mut DrawFn)
-    where
-        DrawFn: FnMut(DrawCmd),
-    {
-        let mut y_offset = 0.0;
-        let x_offset = 0.0;
-        for root_id in &self.roots {
-            let blk = &self.blocks[*root_id];
-            (_, y_offset) = self.draw_block(f, blk, y_offset, x_offset);
+    pub fn paint(&self, painter: &mut impl Painter, viewport: Rect) {
+        painter.push_clip(viewport);
+        let y0 = viewport.y;
+        let y1 = viewport.y + viewport.height;
+
+        for block in visible_roots(&self.root_blocks, y0, y1) {
+            block.paint(painter, viewport, &self.metrics);
         }
-    }
-
-    fn draw_link_underlines<DrawFn>(
-        &self,
-        f: &mut DrawFn,
-        lrun: &cosmic_text::LayoutRun,
-        link_ranges: &[(usize, usize, String)],
-        x_offset: f32,
-        y_offset: f32,
-    ) where
-        DrawFn: FnMut(DrawCmd),
-    {
-        if link_ranges.is_empty() {
-            return;
-        }
-
-        let underline_thickness = self.metrics.font_size * 0.05;
-        let underline_offset = self.metrics.font_size * 0.15;
-
-        let mut i = 0;
-        while i < lrun.glyphs.len() {
-            let glyph = &lrun.glyphs[i];
-
-            let in_link = link_ranges
-                .iter()
-                .any(|(start, end, _)| glyph.start >= *start && glyph.start < *end);
-
-            if in_link {
-                let mut min_x = glyph.x;
-                let mut max_x = glyph.x + glyph.w;
-                let mut j = i + 1;
-
-                while j < lrun.glyphs.len() {
-                    let next_glyph = &lrun.glyphs[j];
-                    let next_in_link = link_ranges.iter().any(|(start, end, _)| {
-                        next_glyph.start >= *start && next_glyph.start < *end
-                    });
-
-                    if !next_in_link {
-                        break;
-                    }
-
-                    min_x = min_x.min(next_glyph.x);
-                    max_x = max_x.max(next_glyph.x + next_glyph.w);
-                    j += 1;
-                }
-
-                f(DrawCmd::Line {
-                    x_start: x_offset + min_x,
-                    y_start: y_offset + lrun.line_y + underline_offset,
-                    x_end: x_offset + max_x,
-                    y_end: y_offset + lrun.line_y + underline_offset,
-                    width: underline_thickness,
-                    color: Color::rgba(0, 102, 204, 255),
-                });
-
-                i = j;
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    fn draw_block<DrawFn>(
-        &self,
-        f: &mut DrawFn,
-        block: &BlockLayout,
-        mut y_offset: f32,
-        mut x_offset: f32,
-    ) -> (f32, f32)
-    where
-        DrawFn: FnMut(DrawCmd),
-    {
-        let (x_start, y_start) = (x_offset, y_offset);
-        let mut is_code_block = false;
-        let mut code_span_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut link_ranges: Vec<(usize, usize, String)> = Vec::new();
-        for decorator in &block.decorators {
-            match decorator {
-                Decorator::Bullet => {
-                    let radius = self.metrics.font_size / 5.0;
-                    let x_center = x_offset + radius;
-                    let y_center = y_offset + self.metrics.line_height / 2.0;
-                    trace!(
-                        "Drawing round bullet with center: ({}, {}) and radius: {}",
-                        x_center, y_center, radius
-                    );
-                    f(DrawCmd::FillCircle {
-                        x: x_center,
-                        y: y_center,
-                        r: radius,
-                        color: Color::rgba(0, 0, 0, 255),
-                    });
-                    x_offset = x_offset + 4.0 * radius;
-                }
-                Decorator::NumberedItem(buffer_id) => {
-                    let buffer = &self.buffers[*buffer_id];
-                    let mut marker_width = 0.0f32;
-                    for lrun in buffer.layout_runs() {
-                        // Track the width from the rightmost glyph
-                        for g in lrun.glyphs.iter() {
-                            marker_width = marker_width.max(g.x + g.w);
-                        }
-                        let glyph_runs = GlyphRun::from_layout_run(&lrun, y_offset, x_offset);
-                        for grun in glyph_runs {
-                            f(DrawCmd::GlyphRun(grun));
-                        }
-                    }
-                    // Add spacing after the marker
-                    x_offset = x_offset + marker_width + self.metrics.font_size * 0.3;
-                }
-                Decorator::BlockQuote => {
-                    // adjust the offset of the child blocks, draw the block quote
-                    // later when we know the actual height of the block
-                    x_offset = x_offset + self.metrics.line_height / 3.0;
-                }
-                Decorator::CodeBlock => {
-                    // Code blocks will be drawn with a background and padding
-                    // We'll handle this after we know the height
-                    is_code_block = true;
-                }
-                Decorator::CodeSpan(start, end) => {
-                    code_span_ranges.push((*start, *end));
-                }
-                Decorator::Link(start, end, url) => {
-                    link_ranges.push((*start, *end, url.clone()));
-                }
-                Decorator::Table { col_count: _ } => {
-                    // Table just acts as a container - rows handle the layout
-                    // We'll draw borders after all content is rendered
-                }
-                Decorator::TableRow { is_header: _ } => {
-                    // Row will be handled specially below to arrange cells horizontally
-                }
-                Decorator::TableCell { col_index: _ } => {
-                    // Cell drawing is handled in the row's special loop
-                }
-            }
-        }
-        if let Some(bid) = block.buffer_id {
-            let buffer = &self.buffers[bid];
-            let mut buffer_height = 0.0;
-
-            // For code blocks, add vertical spacing and draw background
-            if is_code_block {
-                let padding = self.metrics.font_size * 0.3;
-                let vertical_margin = self.metrics.line_height * 0.5;
-
-                // Add top margin + padding/2 to account for background extending above text
-                // This makes top and bottom spacing symmetric
-                y_offset += vertical_margin + padding / 2.0;
-
-                // Calculate total buffer height
-                let mut total_height = 0.0;
-                let mut max_width = 0.0f32;
-                for lrun in buffer.layout_runs() {
-                    total_height += lrun.line_height;
-                    for g in lrun.glyphs.iter() {
-                        max_width = max_width.max(g.x + g.w);
-                    }
-                }
-
-                // Draw background rectangle with symmetric padding
-                f(DrawCmd::FillRect {
-                    x: x_offset - padding,
-                    y: y_offset - padding / 2.0,
-                    width: max_width + padding * 2.0,
-                    height: total_height + padding,
-                    color: Color::rgba(240, 240, 240, 255),
-                });
-                // Note: Don't modify x_offset - background already has symmetric horizontal padding
-            }
-
-            for lrun in buffer.layout_runs() {
-                // Draw backgrounds for inline code spans first
-                if !code_span_ranges.is_empty() {
-                    let code_padding = self.metrics.font_size * 0.15;
-                    let ranges = &code_span_ranges;
-
-                    // Group consecutive glyphs that are in code spans
-                    let mut i = 0;
-                    while i < lrun.glyphs.len() {
-                        let glyph = &lrun.glyphs[i];
-
-                        // Check if this glyph is in a code span
-                        let in_code_span = ranges
-                            .iter()
-                            .any(|(start, end)| glyph.start >= *start && glyph.start < *end);
-
-                        if in_code_span {
-                            // Find the extent of consecutive code glyphs
-                            let mut min_x = glyph.x;
-                            let mut max_x = glyph.x + glyph.w;
-                            let mut j = i + 1;
-
-                            while j < lrun.glyphs.len() {
-                                let next_glyph = &lrun.glyphs[j];
-                                let next_in_code = ranges.iter().any(|(start, end)| {
-                                    next_glyph.start >= *start && next_glyph.start < *end
-                                });
-
-                                if !next_in_code {
-                                    break;
-                                }
-
-                                min_x = min_x.min(next_glyph.x);
-                                max_x = max_x.max(next_glyph.x + next_glyph.w);
-                                j += 1;
-                            }
-
-                            // Draw background for this code span
-                            // Use the font's metrics for proper height
-                            // Fine-tuned for visual balance
-                            let ascent = self.metrics.font_size * 0.80;
-                            let descent = self.metrics.font_size * 0.20;
-                            let text_height = ascent + descent;
-
-                            f(DrawCmd::FillRect {
-                                x: x_offset + min_x - code_padding,
-                                y: y_offset + lrun.line_y - ascent - code_padding,
-                                width: max_x - min_x + code_padding * 2.0,
-                                height: text_height + code_padding * 2.0,
-                                color: Color::rgba(240, 240, 240, 255),
-                            });
-
-                            i = j; // Skip the glyphs we just processed
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-
-                buffer_height += lrun.line_height;
-                let glyph_runs = GlyphRun::from_layout_run(&lrun, y_offset, x_offset);
-                for grun in glyph_runs {
-                    f(DrawCmd::GlyphRun(grun));
-                }
-
-                // Draw underlines for links after text is rendered
-                self.draw_link_underlines(f, &lrun, &link_ranges, x_offset, y_offset);
-            }
-            y_offset += buffer_height;
-
-            // Add bottom margin for code blocks (no x_offset adjustment needed)
-            if is_code_block {
-                let padding = self.metrics.font_size * 0.3;
-                let vertical_margin = self.metrics.line_height * 0.5;
-                // Add bottom padding (from background) and margin (matching top margin)
-                // The padding/2 accounts for the background extending below the text
-                y_offset += padding / 2.0 + vertical_margin;
-            }
-        }
-
-        // Handle tables specially - calculate column widths across all rows first
-        if let Some(Decorator::Table { col_count }) = block.decorators.iter().find_map(|d| {
-            if let Decorator::Table { col_count } = d {
-                Some(d)
-            } else {
-                None
-            }
-        }) {
-            let cell_padding = 5.0;
-            let min_cell_width = 20.0;
-
-            // Calculate column widths by examining all cells across all rows
-            let mut col_widths: Vec<f32> = vec![min_cell_width; *col_count];
-            for row_id in &block.child_ids {
-                let row = &self.blocks[*row_id];
-                for (col_idx, cell_id) in row.child_ids.iter().enumerate() {
-                    if col_idx >= *col_count {
-                        break;
-                    }
-                    let cell = &self.blocks[*cell_id];
-                    if let Some(bid) = cell.buffer_id {
-                        let buffer = &self.buffers[bid];
-                        let mut cell_width = 0.0f32;
-                        for lrun in buffer.layout_runs() {
-                            for g in lrun.glyphs.iter() {
-                                cell_width = cell_width.max(g.x + g.w);
-                            }
-                        }
-                        // Add padding to the content width
-                        col_widths[col_idx] =
-                            col_widths[col_idx].max(cell_width + cell_padding * 2.0);
-                    }
-                }
-            }
-
-            let border_color = Color::rgba(180, 180, 180, 255);
-            let border_width = 1.0;
-            let table_width: f32 = col_widths.iter().sum();
-
-            // Draw each row
-            for row_id in &block.child_ids {
-                let row = &self.blocks[*row_id];
-                let row_y = y_offset;
-
-                // Calculate row height
-                let mut row_height = self.metrics.line_height;
-                for cell_id in &row.child_ids {
-                    let cell = &self.blocks[*cell_id];
-                    if let Some(bid) = cell.buffer_id {
-                        let buffer = &self.buffers[bid];
-                        let mut buffer_height = 0.0;
-                        for lrun in buffer.layout_runs() {
-                            buffer_height += lrun.line_height;
-                        }
-                        row_height = row_height.max(buffer_height);
-                    }
-                }
-
-                // Draw cells
-                let mut cell_x = x_offset;
-                for (col_idx, cell_id) in row.child_ids.iter().enumerate() {
-                    if col_idx >= *col_count {
-                        break;
-                    }
-                    let cell = &self.blocks[*cell_id];
-                    if let Some(bid) = cell.buffer_id {
-                        // Collect link ranges from cell decorators
-                        let mut cell_link_ranges: Vec<(usize, usize, String)> = Vec::new();
-                        for decorator in &cell.decorators {
-                            if let Decorator::Link(start, end, url) = decorator {
-                                cell_link_ranges.push((*start, *end, url.clone()));
-                            }
-                        }
-
-                        let buffer = &self.buffers[bid];
-                        for lrun in buffer.layout_runs() {
-                            let glyph_runs =
-                                GlyphRun::from_layout_run(&lrun, row_y, cell_x + cell_padding);
-                            for grun in glyph_runs {
-                                f(DrawCmd::GlyphRun(grun));
-                            }
-
-                            // Draw underlines for links in table cells
-                            self.draw_link_underlines(
-                                f,
-                                &lrun,
-                                &cell_link_ranges,
-                                cell_x + cell_padding,
-                                row_y,
-                            );
-                        }
-                    }
-                    cell_x += col_widths[col_idx];
-                }
-
-                // Draw horizontal line at top of row
-                f(DrawCmd::Line {
-                    x_start: x_offset,
-                    y_start: row_y,
-                    x_end: x_offset + table_width,
-                    y_end: row_y,
-                    width: border_width,
-                    color: border_color,
-                });
-
-                // Draw vertical lines for each column
-                let mut line_x = x_offset;
-                for col_idx in 0..=*col_count {
-                    f(DrawCmd::Line {
-                        x_start: line_x,
-                        y_start: row_y,
-                        x_end: line_x,
-                        y_end: row_y + row_height,
-                        width: border_width,
-                        color: border_color,
-                    });
-                    if col_idx < *col_count {
-                        line_x += col_widths[col_idx];
-                    }
-                }
-
-                y_offset += row_height;
-            }
-
-            // Draw bottom border of table
-            f(DrawCmd::Line {
-                x_start: x_offset,
-                y_start: y_offset,
-                x_end: x_offset + table_width,
-                y_end: y_offset,
-                width: border_width,
-                color: border_color,
-            });
-        } else if block
-            .decorators
-            .iter()
-            .any(|d| matches!(d, Decorator::TableRow { .. }))
-        {
-            // Table rows are handled by the parent Table block, skip here
-        } else {
-            for cid in &block.child_ids {
-                let child = &self.blocks[*cid];
-                (x_offset, y_offset) = self.draw_block(f, &child, y_offset, x_offset);
-            }
-        }
-
-        for decorator in &block.decorators {
-            match decorator {
-                Decorator::BlockQuote => {
-                    let width = self.metrics.line_height / 10.0;
-                    let x0 = x_start + width / 2.0;
-                    let y0 = y_start;
-                    let x1 = x0;
-                    let y1 = y_offset;
-                    f(DrawCmd::Line {
-                        x_start: x0,
-                        y_start: y0,
-                        x_end: x1,
-                        y_end: y1,
-                        width: self.metrics.line_height / 10.0,
-                        color: Color::rgba(0, 0, 0, 255),
-                    });
-                    trace!(
-                        "Drawing block quote from ({}, {}) to ({}, {})",
-                        x0, y0, x1, y1
-                    );
-                }
-                _ => {}
-            }
-        }
-
-        (x_offset, y_offset)
+        painter.pop_clip();
     }
 }
