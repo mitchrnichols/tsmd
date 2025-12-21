@@ -393,7 +393,10 @@ impl LayoutBlock {
             }
 
             BlockKind::ListItem { marker_layout, .. } => {
-                let marker_w = marker_layout.as_ref().map(|l| l.width()).unwrap_or(0.0);
+                let marker_w = marker_layout
+                    .as_ref()
+                    .map(|l| l.full_width())
+                    .unwrap_or(0.0);
                 let gap = 8.0;
                 let indent = metrics.list_indent.max(marker_w + gap);
 
@@ -426,7 +429,7 @@ impl LayoutBlock {
                                     break;
                                 }
                                 if let BlockKind::TableCell { content } = &mut cell.kind {
-                                    content.layout.break_all_lines(Some(10000.0));
+                                    content.layout.break_all_lines(None);
                                     let w =
                                         content.layout.width() + metrics.table_cell_padding * 2.0;
                                     col_widths[col_idx] = col_widths[col_idx].max(w);
@@ -437,14 +440,55 @@ impl LayoutBlock {
 
                     let border_total = (num_cols + 1) as f32 * metrics.table_border_width;
                     let available_for_content = (available_width - border_total).max(0.0);
-                    let total_natural: f32 = col_widths.iter().sum();
 
-                    if total_natural > available_for_content && total_natural > 0.0 {
+                    let total_natural: f32 = col_widths.iter().sum();
+                    // Hybrid policy:
+                    // - If it fits, keep natural widths and don't wrap cells.
+                    // - If it doesn't fit, shrink columns to fit and then wrap cells.
+                    let wrap_cells = total_natural > available_for_content && total_natural > 0.0;
+                    if wrap_cells {
                         let scale = available_for_content / total_natural;
                         for w in &mut col_widths {
                             *w *= scale;
                         }
+                        // Fix float drift so right edge lands exactly on available width.
+                        let sum_now: f32 = col_widths.iter().sum();
+                        if let Some(last) = col_widths.last_mut() {
+                            *last += available_for_content - sum_now;
+                        }
                     }
+                    // Table width should match the columns + borders:
+                    // - If it fits: hug content (natural width)
+                    // - If it wraps: fill available width (since we scaled to fit)
+                    let used_cols: f32 = col_widths.iter().sum();
+                    let used_w = border_total + used_cols;
+                    let table_w = if wrap_cells {
+                        available_width
+                    } else {
+                        used_w.min(available_width)
+                    };
+                    // Make the table block hug (or fill, when wrapping) horizontally.
+                    frame.width = table_w;
+                    content_frame.width = table_w;
+                    // let total_natural: f32 = col_widths.iter().sum();
+
+                    // if total_natural > available_for_content && total_natural > 0.0 {
+                    //     let scale = available_for_content / total_natural;
+                    //     for w in &mut col_widths {
+                    //         *w *= scale;
+                    //     }
+                    // }
+
+                    // let cols_sum: f32 = col_widths.iter().sum();
+                    // let mut used_w = border_total + cols_sum;
+                    // if used_w > available_width {
+                    //     // Shouldn't happen after the scale-down above, but clamp defensively.
+                    //     used_w = available_width;
+                    // }
+
+                    // // Make the block itself hug horizontally.
+                    // frame.width = used_w;
+                    // content_frame.width = used_w;
 
                     // Column x positions
                     let mut col_x_positions = Vec::with_capacity(num_cols);
@@ -481,7 +525,7 @@ impl LayoutBlock {
                             row.container_frame = Some(Rect {
                                 x,
                                 y: table_y,
-                                width: available_width,
+                                width: used_w,
                                 height: row_height,
                             });
 
@@ -1108,7 +1152,8 @@ impl DocumentState {
     ) -> parley::Layout<Brush> {
         let mut tb = lcx.tree_builder(fcx, display_scale, true, style);
         tb.push_text(text);
-        let (layout, _) = tb.build();
+        let (mut layout, _) = tb.build();
+        layout.break_all_lines(None);
         layout
     }
 
@@ -1253,7 +1298,7 @@ impl DocumentState {
                         block.kind = BlockKind::ListItem {
                             marker: ListMarker::Bullet,
                             marker_layout: Some(self.build_marker_layout(
-                                "•",
+                                "●",
                                 style,
                                 fcx,
                                 lcx,

@@ -107,11 +107,14 @@ This is a paragraph with **bold**, *italic*, `inline code`, and a [link](https:/
 fn main() {
     println!("hello from tsmd");
 }
-Table
-Name	Type	Notes
-Parley	Text layout	Glyph runs
-Vello	Renderer	GPU scene
-tree-sitter-md	Parser	Markdown AST
+```
+## Table
+
+| Name           | Type         | Notes        |
+|----------------|--------------|--------------|
+| Parley         | Text layout| Glyph runs |
+| Vello          | Renderer   | GPU scene    |
+|tree-sitter-md| Parser       | Markdown AST|
 "#;
         let source = Rope::from_str(markdown);
         let doc = DocumentState::new(source)?;
@@ -304,9 +307,6 @@ impl ApplicationHandler for App {
         };
 
         let id = window.id();
-
-        let display_scale: f32 = window.scale_factor() as f32;
-        const PADDING_LOGICAL: f32 = 18.0;
 
         // Create render context + surface + renderer
         let mut render_cx = RenderContext::new();
