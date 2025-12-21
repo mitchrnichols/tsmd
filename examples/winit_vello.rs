@@ -270,7 +270,7 @@ fn main() {
                     base_color: peniko::Color::from_rgb8(255, 255, 255),
                     width,
                     height,
-                    antialiasing_method: vello::AaConfig::Area,
+                    antialiasing_method: vello::AaConfig::Msaa8,
                 },
             )
             .context("vello render_to_texture failed")?;

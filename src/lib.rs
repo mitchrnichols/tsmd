@@ -444,9 +444,10 @@ impl LayoutBlock {
                     let total_natural: f32 = col_widths.iter().sum();
                     // Hybrid policy:
                     // - If it fits, keep natural widths and don't wrap cells.
-                    // - If it doesn't fit, shrink columns to fit and then wrap cells.
+                    // - If it doesn't fit, shrink columns proportionally and then wrap cells.
                     let wrap_cells = total_natural > available_for_content && total_natural > 0.0;
                     if wrap_cells {
+                        // Scale columns proportionally to fit available space
                         let scale = available_for_content / total_natural;
                         for w in &mut col_widths {
                             *w *= scale;
@@ -457,6 +458,7 @@ impl LayoutBlock {
                             *last += available_for_content - sum_now;
                         }
                     }
+
                     // Table width should match the columns + borders:
                     // - If it fits: hug content (natural width)
                     // - If it wraps: fill available width (since we scaled to fit)
@@ -470,25 +472,6 @@ impl LayoutBlock {
                     // Make the table block hug (or fill, when wrapping) horizontally.
                     frame.width = table_w;
                     content_frame.width = table_w;
-                    // let total_natural: f32 = col_widths.iter().sum();
-
-                    // if total_natural > available_for_content && total_natural > 0.0 {
-                    //     let scale = available_for_content / total_natural;
-                    //     for w in &mut col_widths {
-                    //         *w *= scale;
-                    //     }
-                    // }
-
-                    // let cols_sum: f32 = col_widths.iter().sum();
-                    // let mut used_w = border_total + cols_sum;
-                    // if used_w > available_width {
-                    //     // Shouldn't happen after the scale-down above, but clamp defensively.
-                    //     used_w = available_width;
-                    // }
-
-                    // // Make the block itself hug horizontally.
-                    // frame.width = used_w;
-                    // content_frame.width = used_w;
 
                     // Column x positions
                     let mut col_x_positions = Vec::with_capacity(num_cols);
@@ -510,10 +493,14 @@ impl LayoutBlock {
                                     break;
                                 }
                                 if let BlockKind::TableCell { content } = &mut cell.kind {
-                                    let cell_w = (col_widths[col_idx]
-                                        - metrics.table_cell_padding * 2.0)
-                                        .max(0.0);
-                                    content.layout.break_all_lines(Some(cell_w));
+                                    // Only wrap cell content if table doesn't fit
+                                    if wrap_cells {
+                                        let cell_w = (col_widths[col_idx]
+                                            - metrics.table_cell_padding * 2.0)
+                                            .max(0.0);
+                                        content.layout.break_all_lines(Some(cell_w));
+                                    }
+                                    // If not wrapping, cells already have their natural width from first pass
                                     let cell_h =
                                         content.layout.height() + metrics.table_cell_padding * 2.0;
                                     row_height = row_height.max(cell_h);
