@@ -1,0 +1,124 @@
+MARKDOWN RENDERER PROGRESS REPORT
+=================================
+Date: 2026-01-01
+
+OVERVIEW
+--------
+This report documents the changes made to fix markdown layout and rendering issues
+in the tsmd library, specifically around cursor positioning, heading styles, and
+incomplete markdown parsing.
+
+
+ISSUES ADDRESSED
+----------------
+
+1. CURSOR POSITION MISMATCH WITH HEADING MARKERS
+   Problem: When cursor was on a blank line and user typed "# ", the heading style
+   activated but cursor position was calculated incorrectly because the block's byte
+   range included the heading marker "# " while the layout text excluded it.
+
+   Solution: Introduced `SourceMapping` struct (lib.rs:169-250) that tracks mappings
+   between source byte offsets and layout byte indices. This handles:
+   - Heading markers ("# ", "## ", etc.)
+   - Inline formatting tokens ("*", "**", "`", etc.)
+   - Link syntax ("[", "]", "(", ")")
+
+   The mapping is used in `cursor_position`, `hit_test`, and `selection_rects` to
+   correctly translate between source positions and layout positions.
+
+2. HEADING STYLE APPLIED TO NEWLINE CHARACTERS
+   Problem: Heading styles (large font size) were being applied to trailing newline
+   characters, causing the cursor to jump down by an extra line height after a heading.
+
+   Solution: In `layout_inline_node` (lib.rs:1041-1056), we now strip trailing newlines
+   from the layout range before building the layout. The `layout_end` variable is
+   computed by walking backwards from `range.end_byte` and skipping '\n' and '\r'
+   characters. This ensures newlines don't inherit heading font sizes.
+
+3. BLOCK BOUNDARY CURSOR OWNERSHIP
+   Problem: When cursor was at the boundary between a heading and the following
+   paragraph, it would show heading-height cursor instead of paragraph-height.
+
+   Solution: Modified `LayoutState::cursor_position` (lib.rs:2061+) to prefer the
+   LAST matching block at boundary positions, so the later block (paragraph) wins
+   over the earlier block (heading).
+
+4. INCOMPLETE HEADINGS NOT RENDERING (ERROR NODES)
+   Problem: When typing "# Heading" without a trailing newline, tree-sitter-md
+   produces an ERROR node instead of an atx_heading node. This caused the heading
+   to not render at all until enough characters were typed.
+
+   Root Cause: Tree-sitter markdown requires trailing newlines to properly parse
+   line-based blocks. Without a newline, the parser treats the input as incomplete/error.
+
+   Solution: Added ERROR node handling in the layout traversal (lib.rs:1446-1472).
+   When an ERROR node is encountered, we check if it contains heading markers
+   (atx_h1_marker, atx_h2_marker, etc.) using `extract_heading_level_from_error`.
+   If found, we treat it as an incomplete heading and render it with proper heading
+   styling.
+
+5. FALLBACK RENDERING FOR UNRECOGNIZED CONTENT
+   Problem: Content that tree-sitter doesn't recognize as any block type would
+   not render at all.
+
+   Solution: Added fallback at end of layout() (lib.rs:1708-1730) that creates a
+   plain paragraph for any source content when no blocks are created. This ensures
+   text is always visible even during incomplete parsing states.
+
+
+KEY CODE CHANGES
+----------------
+
+lib.rs - SourceMapping struct (lines 169-250):
+  - `new()` - Create empty mapping
+  - `push(src_start, src_end, lay_start, lay_end)` - Record a mapping
+  - `source_to_layout(source_idx)` - Convert source offset to layout index
+  - `layout_to_source(layout_idx)` - Convert layout index to source offset
+
+lib.rs - InlineContent struct (lines 252-260):
+  - Added `source_mapping: SourceMapping` field
+
+lib.rs - layout_inline_node (lines 1032-1368):
+  - Added `layout_end` calculation to strip trailing newlines
+  - Added `push_text_span` helper that records source mappings
+  - Fallback path handles blocks without inline tree (incomplete headings)
+
+lib.rs - extract_heading_level_from_error (lines 995-1020):
+  - New helper to detect heading markers inside ERROR nodes
+
+lib.rs - layout() block traversal (lines 1446-1472):
+  - Added "ERROR" case that checks for incomplete headings
+
+lib.rs - LayoutState::cursor_position (lines 2061+):
+  - Changed to prefer last matching block at boundaries
+
+
+DEBUG LOGGING ADDED
+-------------------
+Extensive debug logging was added throughout for troubleshooting:
+
+- PARSE phase: Source text and tree-sitter block tree structure
+- LAYOUT phase: Node traversal, block creation, layout dimensions
+- PAINT phase: Source text, root blocks, visible blocks, viewport, line metrics
+
+To enable: RUST_LOG=tsmd=debug cargo run
+
+
+KNOWN LIMITATIONS / FUTURE WORK
+-------------------------------
+
+1. ERROR node handling currently only covers incomplete headings. Other block types
+   (lists, block quotes, fenced code) may have similar issues when typed without
+   trailing newlines. These should be investigated and handled if needed.
+
+2. The debug logging is verbose and should be removed or gated behind a feature
+   flag before release.
+
+3. Tree-sitter markdown fundamentally requires trailing newlines for proper parsing.
+   An alternative approach would be to append a virtual newline during parsing,
+   but this would complicate byte offset tracking throughout the codebase.
+
+
+FILES MODIFIED
+--------------
+- tsmd/src/lib.rs - Main layout engine with all changes described above
