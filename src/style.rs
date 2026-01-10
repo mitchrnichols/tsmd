@@ -1,6 +1,6 @@
 //! Text style management.
 
-use parley::{FontStyle, FontWeight, LineHeight, TextStyle};
+use parley::{FontStack, FontStyle, FontWeight, LineHeight, TextStyle};
 
 use crate::Brush;
 
@@ -16,8 +16,9 @@ impl<'a> StyleStack<'a> {
         }
     }
 
-    pub fn with_base_style(font_size: f32, line_height: f32) -> Self {
+    pub fn with_base_style(font_stack: FontStack<'a>, font_size: f32, line_height: f32) -> Self {
         let mut base = TextStyle::default();
+        base.font_stack = font_stack;
         base.font_size = font_size;
         base.line_height = LineHeight::FontSizeRelative(line_height / font_size);
         Self { stack: vec![base] }

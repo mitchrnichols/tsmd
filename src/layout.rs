@@ -1167,7 +1167,6 @@ fn visible_roots(roots: &[LayoutBlock], y0: f32, y1: f32) -> impl Iterator<Item 
 pub struct LayoutState {
     pub root_blocks: Vec<LayoutBlock>,
     pub height: f32,
-    pub(crate) metrics: LayoutMetrics,
     /// Copy of source text for debugging (with escaped newlines)
     pub(crate) debug_source: String,
 }
@@ -1177,18 +1176,16 @@ impl LayoutState {
     pub(crate) fn new(
         root_blocks: Vec<LayoutBlock>,
         height: f32,
-        metrics: LayoutMetrics,
         debug_source: String,
     ) -> Self {
         Self {
             root_blocks,
             height,
-            metrics,
             debug_source,
         }
     }
 
-    pub fn paint(&self, painter: &mut impl Painter, viewport: Rect) {
+    pub fn paint(&self, painter: &mut impl Painter, viewport: Rect, metrics: &LayoutMetrics) {
         debug!("=== PAINT PHASE ===");
         debug!("Source text: {:?}", self.debug_source);
         debug!(
@@ -1222,17 +1219,17 @@ impl LayoutState {
         let visible: Vec<_> = visible_roots(&self.root_blocks, y0, y1).collect();
         debug!("Visible blocks: {}", visible.len());
         for block in visible {
-            block.paint(painter, viewport, &self.metrics);
+            block.paint(painter, viewport, metrics);
         }
         painter.pop_clip();
     }
 
     /// Hit test at the given coordinates, returning the source byte offset.
-    pub fn hit_test(&self, x: f32, y: f32) -> Option<HitTestResult> {
+    pub fn hit_test(&self, x: f32, y: f32, metrics: &LayoutMetrics) -> Option<HitTestResult> {
         // Find the block containing this point
         for block in &self.root_blocks {
             if block.contains_point(x, y) {
-                if let Some(result) = block.hit_test(x, y, &self.metrics) {
+                if let Some(result) = block.hit_test(x, y, metrics) {
                     return Some(result);
                 }
             }
@@ -1267,13 +1264,13 @@ impl LayoutState {
     }
 
     /// Get the cursor position for a byte offset in the source.
-    pub fn cursor_position(&self, byte_offset: usize) -> Option<CursorPosition> {
+    pub fn cursor_position(&self, byte_offset: usize, metrics: &LayoutMetrics) -> Option<CursorPosition> {
         // Handle empty document - return default position at origin
         if self.root_blocks.is_empty() {
             return Some(CursorPosition {
                 x: 0.0,
                 y: 0.0,
-                height: self.metrics.base_line_height,
+                height: metrics.base_line_height,
             });
         }
 
@@ -1285,7 +1282,7 @@ impl LayoutState {
         for block in &self.root_blocks {
             if byte_offset >= block.range.0 && byte_offset <= block.range.1 {
                 containing_block = Some(block);
-                if let Some(pos) = block.cursor_position(byte_offset, &self.metrics) {
+                if let Some(pos) = block.cursor_position(byte_offset, metrics) {
                     result = Some(pos);
                 }
             }
@@ -1304,7 +1301,7 @@ impl LayoutState {
                 return Some(CursorPosition {
                     x: container_frame.x,
                     y: container_frame.y,
-                    height: self.metrics.base_line_height,
+                    height: metrics.base_line_height,
                 });
             }
         }
@@ -1332,12 +1329,12 @@ impl LayoutState {
                     0
                 };
 
-                let extra_y = trailing_newlines as f32 * self.metrics.base_line_height;
+                let extra_y = trailing_newlines as f32 * metrics.base_line_height;
 
                 return Some(CursorPosition {
                     x: container_frame.x,
                     y: container_frame.y + container_frame.height + extra_y,
-                    height: self.metrics.base_line_height,
+                    height: metrics.base_line_height,
                 });
             }
         }
@@ -1346,12 +1343,12 @@ impl LayoutState {
         Some(CursorPosition {
             x: 0.0,
             y: 0.0,
-            height: self.metrics.base_line_height,
+            height: metrics.base_line_height,
         })
     }
 
     /// Get selection rectangles for a byte range.
-    pub fn selection_rects(&self, start: usize, end: usize) -> Vec<Rect> {
+    pub fn selection_rects(&self, start: usize, end: usize, metrics: &LayoutMetrics) -> Vec<Rect> {
         let mut rects = Vec::new();
         let (sel_start, sel_end) = if start <= end {
             (start, end)
@@ -1360,7 +1357,7 @@ impl LayoutState {
         };
 
         for block in &self.root_blocks {
-            rects.extend(block.selection_rects(sel_start, sel_end, &self.metrics));
+            rects.extend(block.selection_rects(sel_start, sel_end, metrics));
         }
 
         rects

@@ -23,10 +23,11 @@ pub struct DocumentState {
     pub inl_lang: Language,
     pub blk_tree: Tree,
     pub inl_trees: Vec<(Range, Tree)>,
+    pub metrics: LayoutMetrics,
 }
 
 impl DocumentState {
-    pub fn new(source: Rope) -> Result<Self> {
+    pub fn new(source: Rope, metrics: LayoutMetrics) -> Result<Self> {
         let mut parser = Parser::new();
         let blk_lang = LANGUAGE.into();
         let inl_lang = INLINE_LANGUAGE.into();
@@ -144,6 +145,7 @@ impl DocumentState {
             inl_lang,
             blk_tree,
             inl_trees,
+            metrics,
         })
     }
 
@@ -1061,14 +1063,18 @@ impl DocumentState {
         fcx: &mut parley::FontContext,
         lcx: &mut LayoutContext<Brush>,
         width: f32,
-        display_scale: f32,
+        font_stack: FontStack<'_>,
         cursor_pos: Option<usize>,
     ) -> LayoutState {
-        let metrics = LayoutMetrics::default().scaled(display_scale);
+        let display_scale = self.metrics.display_scale;
+        let metrics = &self.metrics;
         let mut cursor = self.blk_tree.walk();
         let mut entering = true;
-        let mut style_stack =
-            StyleStack::with_base_style(metrics.base_font_size, metrics.base_line_height);
+        let mut style_stack = StyleStack::with_base_style(
+            font_stack,
+            metrics.base_font_size,
+            metrics.base_line_height,
+        );
         let mut block_stack: Vec<LayoutBlock> = vec![];
         let mut roots: Vec<LayoutBlock> = vec![];
         let mut height = 0.0;
@@ -1899,6 +1905,6 @@ impl DocumentState {
             height
         );
 
-        LayoutState::new(roots, height, metrics, debug_source)
+        LayoutState::new(roots, height, debug_source)
     }
 }

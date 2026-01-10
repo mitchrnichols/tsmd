@@ -20,7 +20,7 @@ pub use style::StyleStack;
 
 // Re-export parley types that users need
 pub use parley::fontique;
-pub use parley::{FontContext, LayoutContext};
+pub use parley::{FontContext, FontStack, LayoutContext};
 pub use ropey::Rope;
 
 // ============================================================================
@@ -233,7 +233,9 @@ pub struct LayoutBlock {
 }
 
 /// Metrics for layout calculations.
+#[derive(Clone)]
 pub struct LayoutMetrics {
+    pub display_scale: f32,
     pub base_font_size: f32,
     pub base_line_height: f32,
     pub paragraph_spacing: f32,
@@ -255,6 +257,7 @@ pub struct LayoutMetrics {
 impl Default for LayoutMetrics {
     fn default() -> Self {
         Self {
+            display_scale: 1.0,
             base_font_size: 15.0,
             base_line_height: 20.0,
             paragraph_spacing: 0.0,
@@ -276,8 +279,40 @@ impl Default for LayoutMetrics {
 }
 
 impl LayoutMetrics {
+    /// Set the font size and recompute all font-relative metrics.
+    pub fn with_font_size(mut self, font_size: f32) -> Self {
+        let line_height = font_size * 1.4;
+        self.base_font_size = font_size;
+        self.base_line_height = line_height;
+        self.blockquote_indent = font_size * 1.5;
+        self.list_indent = font_size * 1.5;
+        self.bullet_width = font_size * 0.5;
+        self.number_width_per_digit = font_size * 0.5;
+        self.number_suffix_width = font_size * 0.75;
+        self.list_item_min_height = line_height;
+        self.code_block_padding = font_size * 0.75;
+        self.table_cell_padding = font_size * 0.5;
+        self.table_row_min_height = line_height * 1.2;
+        self
+    }
+
+    /// Set a custom line height.
+    pub fn with_line_height(mut self, line_height: f32) -> Self {
+        self.base_line_height = line_height;
+        self.list_item_min_height = line_height;
+        self.table_row_min_height = line_height * 1.2;
+        self
+    }
+
+    /// Set the display scale factor.
+    pub fn with_display_scale(mut self, display_scale: f32) -> Self {
+        self.display_scale = display_scale;
+        self
+    }
+
     pub fn scaled(&self, s: f32) -> Self {
         Self {
+            display_scale: self.display_scale,
             base_font_size: self.base_font_size * s,
             base_line_height: self.base_line_height * s,
             paragraph_spacing: self.paragraph_spacing * s,
@@ -318,6 +353,13 @@ pub struct CursorPosition {
     pub height: f32,
 }
 
+/// Helper to get a default font stack for tests
+#[cfg(test)]
+fn default_font_stack() -> FontStack<'static> {
+    use std::borrow::Cow;
+    FontStack::List(Cow::Borrowed(&[]))
+}
+
 #[cfg(test)]
 mod cursor_tests {
     use super::*;
@@ -330,7 +372,7 @@ mod cursor_tests {
 
         // Test cursor position with trailing space
         let source = Rope::from_str("hello ");
-        let mut doc = DocumentState::new(source).expect("Failed to create doc");
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).expect("Failed to create doc");
 
         // Debug: print inline tree ranges
         println!("Inline trees:");
@@ -338,7 +380,7 @@ mod cursor_tests {
             println!("  range: {}..{}", range.start_byte, range.end_byte);
         }
 
-        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, None);
+        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), None);
 
         // Print debug info
         println!("Source: 'hello ' (6 bytes)");
@@ -355,11 +397,11 @@ mod cursor_tests {
         }
 
         // Cursor at position 5 (after 'o', before space)
-        let pos5 = layout.cursor_position(5);
+        let pos5 = layout.cursor_position(5, &doc.metrics);
         println!("Cursor at 5: {:?}", pos5);
 
         // Cursor at position 6 (after space)
-        let pos6 = layout.cursor_position(6);
+        let pos6 = layout.cursor_position(6, &doc.metrics);
         println!("Cursor at 6: {:?}", pos6);
 
         // Both positions should be on the same line (same y coordinate)
@@ -381,23 +423,23 @@ mod cursor_tests {
 
         // Test with a narrow width that might cause different behavior
         let source = Rope::from_str("hello ");
-        let mut doc = DocumentState::new(source).expect("Failed to create doc");
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).expect("Failed to create doc");
 
         // Use a narrow width (100px)
-        let layout = doc.layout(&mut fcx, &mut lcx, 100.0, 1.0, None);
+        let layout = doc.layout(&mut fcx, &mut lcx, 100.0, default_font_stack(), None);
 
         println!("\n=== Narrow width test ===");
         println!("Source: 'hello ' (6 bytes)");
         println!("Layout width: 100.0, height: {}", layout.height);
 
         for i in 0..=6 {
-            let pos = layout.cursor_position(i);
+            let pos = layout.cursor_position(i, &doc.metrics);
             println!("Cursor at {}: {:?}", i, pos);
         }
 
         // Cursor at position 6 should be on the same line as position 5
-        let pos5 = layout.cursor_position(5);
-        let pos6 = layout.cursor_position(6);
+        let pos5 = layout.cursor_position(5, &doc.metrics);
+        let pos6 = layout.cursor_position(6, &doc.metrics);
         if let (Some(p5), Some(p6)) = (pos5, pos6) {
             assert!(
                 (p6.y - p5.y).abs() < 5.0,
@@ -416,24 +458,24 @@ mod cursor_tests {
         // Test with a width just barely fitting "hello" - the space might trigger wrap
         // "hello" is about 34 pixels wide based on earlier tests
         let source = Rope::from_str("hello ");
-        let mut doc = DocumentState::new(source).expect("Failed to create doc");
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).expect("Failed to create doc");
 
         // Use a width just barely fitting hello (around 40px)
-        let layout = doc.layout(&mut fcx, &mut lcx, 40.0, 1.0, None);
+        let layout = doc.layout(&mut fcx, &mut lcx, 40.0, default_font_stack(), None);
 
         println!("\n=== Wrap boundary test (width=40) ===");
         println!("Source: 'hello ' (6 bytes)");
         println!("Layout height: {}", layout.height);
 
         for i in 0..=6 {
-            let pos = layout.cursor_position(i);
+            let pos = layout.cursor_position(i, &doc.metrics);
             println!("Cursor at {}: {:?}", i, pos);
         }
 
         // Even at narrow width, cursor after space should stay on same line
         // (since there's nothing to wrap to)
-        let pos5 = layout.cursor_position(5);
-        let pos6 = layout.cursor_position(6);
+        let pos5 = layout.cursor_position(5, &doc.metrics);
+        let pos6 = layout.cursor_position(6, &doc.metrics);
         println!("pos5={:?}, pos6={:?}", pos5, pos6);
 
         // Note: This test might actually show a wrapped cursor, which would explain the bug
@@ -456,14 +498,14 @@ mod cursor_tests {
             );
 
             let source = Rope::from_str(&text);
-            let mut doc = DocumentState::new(source).expect("Failed to create doc");
+            let mut doc = DocumentState::new(source, LayoutMetrics::default()).expect("Failed to create doc");
 
             // Print inline trees
             for (range, _tree) in &doc.inl_trees {
                 println!("Inline tree range: {}..{}", range.start_byte, range.end_byte);
             }
 
-            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, None);
+            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), None);
 
             // Check source mapping end
             for block in &layout.root_blocks {
@@ -477,7 +519,7 @@ mod cursor_tests {
 
             // Get cursor position at end of text
             let cursor_pos = text.len();
-            let pos = layout.cursor_position(cursor_pos);
+            let pos = layout.cursor_position(cursor_pos, &doc.metrics);
             println!("Cursor at {}: {:?}", cursor_pos, pos);
 
             // Cursor should always be on first line
@@ -503,7 +545,7 @@ mod cursor_tests {
         for text in ["h", "he", "hel", "hell", "hello", "hello "] {
             println!("\n=== Testing: {:?} (len={}) ===", text, text.len());
             let source = Rope::from_str(text);
-            let mut doc = DocumentState::new(source).expect("Failed to create doc");
+            let mut doc = DocumentState::new(source, LayoutMetrics::default()).expect("Failed to create doc");
 
             // Print tree structure
             fn print_tree(node: tree_sitter::Node, depth: usize) {
@@ -528,11 +570,11 @@ mod cursor_tests {
             println!("Block tree:");
             print_tree(doc.blk_tree.root_node(), 0);
 
-            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, None);
+            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), None);
             println!("Layout height: {}", layout.height);
 
             // Check cursor at end of text
-            let end_pos = layout.cursor_position(text.len());
+            let end_pos = layout.cursor_position(text.len(), &doc.metrics);
             println!("Cursor at end ({}): {:?}", text.len(), end_pos);
 
             // Cursor at end should be on the first line
@@ -560,12 +602,12 @@ mod cursor_tests {
         let mut lcx = parley::LayoutContext::new();
 
         let source = Rope::from_str("hello \n");
-        let mut doc = DocumentState::new(source).expect("Failed to create doc");
-        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, None);
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).expect("Failed to create doc");
+        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), None);
 
-        let pos5 = layout.cursor_position(5); // after 'o', before space
-        let pos6 = layout.cursor_position(6); // after space, before newline
-        let pos7 = layout.cursor_position(7); // after newline
+        let pos5 = layout.cursor_position(5, &doc.metrics); // after 'o', before space
+        let pos6 = layout.cursor_position(6, &doc.metrics); // after space, before newline
+        let pos7 = layout.cursor_position(7, &doc.metrics); // after newline
 
         if let (Some(p5), Some(p6), Some(p7)) = (pos5, pos6, pos7) {
             // pos5 and pos6 should be on the same line
@@ -594,8 +636,8 @@ mod cursor_tests {
         // "- item\n\n\n" = list item followed by 2 blank lines
         let text = "- item\n\n\n";
         let source = Rope::from_str(text);
-        let mut doc = DocumentState::new(source).unwrap();
-        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, None);
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).unwrap();
+        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), None);
 
         println!("\n=== List with trailing newlines ===");
         println!("Source: {:?} ({} bytes)", text, text.len());
@@ -635,9 +677,9 @@ mod cursor_tests {
 
         // Test cursor positioning in the blank lines
         // Cursor at position 7 (after first \n) should be in blank area
-        let cursor_7 = layout.cursor_position(7);
-        let cursor_8 = layout.cursor_position(8);
-        let cursor_9 = layout.cursor_position(9);
+        let cursor_7 = layout.cursor_position(7, &doc.metrics);
+        let cursor_8 = layout.cursor_position(8, &doc.metrics);
+        let cursor_9 = layout.cursor_position(9, &doc.metrics);
 
         println!("Cursor at 7: {:?}", cursor_7);
         println!("Cursor at 8: {:?}", cursor_8);
@@ -680,9 +722,9 @@ mod list_tests {
         for text in ["- ", "* ", "+ ", "1. ", "1)", "10. "] {
             let source = Rope::from_str(text);
             let mut doc =
-                DocumentState::new(source).expect(&format!("Failed to create doc for {:?}", text));
+                DocumentState::new(source, LayoutMetrics::default()).expect(&format!("Failed to create doc for {:?}", text));
             // Should not panic
-            let _layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, None);
+            let _layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), None);
         }
     }
 
@@ -695,8 +737,8 @@ mod list_tests {
         for text in ["- hello", "* world", "+ test", "1. first", "2. second"] {
             let source = Rope::from_str(text);
             let mut doc =
-                DocumentState::new(source).expect(&format!("Failed to create doc for {:?}", text));
-            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, None);
+                DocumentState::new(source, LayoutMetrics::default()).expect(&format!("Failed to create doc for {:?}", text));
+            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), None);
             assert!(
                 layout.height > 0.0,
                 "Layout should have positive height for {:?}",
@@ -725,13 +767,13 @@ mod syntax_token_tests {
         //             12-13: "**" (closing)
         //             14-19: " world"
         let source = Rope::from_str("hello **bold** world");
-        let mut doc = DocumentState::new(source).expect("Failed to create doc");
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).expect("Failed to create doc");
 
         // Layout without cursor (None) - delimiters should be skipped
-        let layout_without_cursor = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, None);
+        let layout_without_cursor = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), None);
 
         // Layout with cursor at position 10 (inside "bold") - delimiters should be included
-        let layout_with_cursor = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(10));
+        let layout_with_cursor = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(10));
 
         // When delimiters are included, source position 8 (start of "bold") should map to
         // layout position 8 (after "hello **"), not position 6 (after "hello ")
@@ -766,13 +808,13 @@ mod syntax_token_tests {
         // Note: "# Hello" is a complete heading but tree-sitter may or may not create inline tree
         // depending on whether there's a trailing newline. Test with fallback path.
         let source = Rope::from_str("# Hello");
-        let mut doc = DocumentState::new(source).expect("Failed to create doc");
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).expect("Failed to create doc");
 
         // Layout without cursor - heading marker should NOT be in layout
-        let layout_without = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, None);
+        let layout_without = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), None);
 
         // Layout with cursor at position 3 (inside "Hello") - marker should be shown
-        let layout_with = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(3));
+        let layout_with = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(3));
 
         // Check that the layout with cursor has more content
         for block in &layout_without.root_blocks {
@@ -807,10 +849,10 @@ mod list_cursor_tests {
         // Test with incomplete list item "- "
         let text = "- ";
         let source = Rope::from_str(text);
-        let mut doc = DocumentState::new(source).unwrap();
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).unwrap();
 
         // Get layout with cursor at position 0
-        let layout0 = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(0));
+        let layout0 = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(0));
 
         // Debug: print block structure
         println!("Root blocks: {}", layout0.root_blocks.len());
@@ -847,17 +889,17 @@ mod list_cursor_tests {
             }
         }
 
-        let pos0 = layout0.cursor_position(0);
+        let pos0 = layout0.cursor_position(0, &doc.metrics);
         println!("Position 0: {:?}", pos0);
 
         // Get layout with cursor at position 1
-        let layout1 = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(1));
-        let pos1 = layout1.cursor_position(1);
+        let layout1 = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(1));
+        let pos1 = layout1.cursor_position(1, &doc.metrics);
         println!("Position 1: {:?}", pos1);
 
         // Get layout with cursor at position 2
-        let layout2 = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(2));
-        let pos2 = layout2.cursor_position(2);
+        let layout2 = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(2));
+        let pos2 = layout2.cursor_position(2, &doc.metrics);
         println!("Position 2: {:?}", pos2);
 
         // All positions should be different
@@ -896,10 +938,10 @@ mod list_cursor_tests {
         // Test with complete list item "- test"
         let text = "- test";
         let source = Rope::from_str(text);
-        let mut doc = DocumentState::new(source).unwrap();
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).unwrap();
 
         // Get layout with cursor at position 1 (inside marker)
-        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(1));
+        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(1));
 
         println!("\n=== List item with content: {:?} ===", text);
         println!("Root blocks: {}", layout.root_blocks.len());
@@ -973,8 +1015,8 @@ mod list_cursor_tests {
 
         // Check cursor positions
         for pos in 0..=6 {
-            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(pos));
-            let cursor = layout.cursor_position(pos);
+            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(pos));
+            let cursor = layout.cursor_position(pos, &doc.metrics);
             println!("Cursor at byte {}: {:?}", pos, cursor);
         }
     }
@@ -989,9 +1031,9 @@ mod list_cursor_tests {
         // This creates a list item followed by a paragraph
         let text = "- test\n\nfoo";
         let source = Rope::from_str(text);
-        let mut doc = DocumentState::new(source).unwrap();
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).unwrap();
 
-        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(8));
+        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(8));
 
         println!("\n=== List then paragraph: {:?} ===", text);
         println!("Root blocks: {}", layout.root_blocks.len());
@@ -1027,8 +1069,8 @@ mod list_cursor_tests {
         // Test cursor positions around the boundary
         // byte 7 is '\n' (second newline), byte 8 is 'f'
         for pos in 6..=10 {
-            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(pos));
-            let cursor = layout.cursor_position(pos);
+            let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(pos));
+            let cursor = layout.cursor_position(pos, &doc.metrics);
             println!(
                 "Cursor at byte {} (char {:?}): {:?}",
                 pos,
@@ -1039,11 +1081,11 @@ mod list_cursor_tests {
 
         // The cursor at position 8 (start of "foo") should be in the paragraph,
         // not in the list item. Check that y position is different from list item.
-        let layout_at_6 = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(6));
-        let pos_at_6 = layout_at_6.cursor_position(6).unwrap();
+        let layout_at_6 = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(6));
+        let pos_at_6 = layout_at_6.cursor_position(6, &doc.metrics).unwrap();
 
-        let layout_at_8 = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(8));
-        let pos_at_8 = layout_at_8.cursor_position(8).unwrap();
+        let layout_at_8 = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(8));
+        let pos_at_8 = layout_at_8.cursor_position(8, &doc.metrics).unwrap();
 
         println!("pos_at_6 (in list): {:?}", pos_at_6);
         println!("pos_at_8 (in paragraph): {:?}", pos_at_8);
@@ -1065,9 +1107,9 @@ mod list_cursor_tests {
         // Test blockquote followed by paragraph
         let text = "> quote\n\nparagraph";
         let source = Rope::from_str(text);
-        let mut doc = DocumentState::new(source).unwrap();
+        let mut doc = DocumentState::new(source, LayoutMetrics::default()).unwrap();
 
-        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, 1.0, Some(10));
+        let layout = doc.layout(&mut fcx, &mut lcx, 800.0, default_font_stack(), Some(10));
 
         println!("\n=== Blockquote then paragraph: {:?} ===", text);
         println!("Root blocks: {}", layout.root_blocks.len());
