@@ -199,7 +199,7 @@ pub enum BlockKind {
     BlockQuote,
     ListItem {
         marker: ListMarker,
-        /// Display layout: bullet "●" for unordered or number for ordered lists
+        /// Display layout: bullet "•" for unordered or number for ordered lists
         marker_layout: Option<Layout<Brush>>,
         /// Source layout: actual source text ("- " or "1. ") for cursor positioning
         marker_source_layout: Option<Layout<Brush>>,
@@ -281,7 +281,7 @@ impl Default for LayoutMetrics {
 impl LayoutMetrics {
     /// Set the font size and recompute all font-relative metrics.
     pub fn with_font_size(mut self, font_size: f32) -> Self {
-        let line_height = font_size * 1.4;
+        let line_height = font_size * 1.5;
         self.base_font_size = font_size;
         self.base_line_height = line_height;
         self.blockquote_indent = font_size * 1.5;
@@ -1136,6 +1136,202 @@ mod list_cursor_tests {
                     println!("  BlankLine line_count={}", line_count);
                 }
                 _ => println!("  Other block type"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod font_index_tests {
+    use crate::Brush;
+    use parley::{FontStack, FontWeight, StyleProperty, LayoutContext, FontContext};
+    use std::borrow::Cow;
+
+    /// Test to verify if Parley correctly changes font_index between bold/normal spans
+    /// for TTC font collections like SF Pro.
+    ///
+    /// This test creates text with the pattern: [BOLD "This"][NORMAL " is normal"]
+    /// and checks if the resulting runs have different font_index values.
+    #[test]
+    fn test_font_index_changes_with_weight() {
+        let mut fcx = FontContext::new();
+        let mut lcx = LayoutContext::<Brush>::new();
+
+        // Use SF Pro if available, otherwise this test will show what happens with the default font
+        let font_family = "SF Pro";
+        let font_stack = FontStack::Source(Cow::Owned(font_family.to_string()));
+
+        // Build base style
+        let mut base_style = parley::TextStyle::default();
+        base_style.font_stack = font_stack;
+        base_style.font_size = 17.0;
+
+        // Create layout with TreeBuilder
+        let scale = 1.0;
+        let mut builder = lcx.tree_builder(&mut fcx, scale, true, &base_style);
+
+        // Push BOLD text first
+        builder.push_style_modification_span(&[StyleProperty::FontWeight(FontWeight::BOLD)]);
+        builder.push_text("Bold");
+        builder.pop_style_span();
+
+        // Push NORMAL text
+        builder.push_style_modification_span(&[StyleProperty::FontWeight(FontWeight::NORMAL)]);
+        builder.push_text(" normal");
+        builder.pop_style_span();
+
+        // Build layout
+        let (mut layout, _text) = builder.build();
+        layout.break_all_lines(Some(800.0));
+
+        // Examine the runs
+        println!("\n=== Font Index Test with '{}' ===", font_family);
+        println!("Text: 'Bold normal'");
+
+        let mut font_indices = Vec::new();
+
+        for (line_idx, line) in layout.lines().enumerate() {
+            println!("Line {}:", line_idx);
+            for (run_idx, run) in line.runs().enumerate() {
+                let font = run.font();
+                let text_range = run.text_range();
+                println!(
+                    "  Run {}: text_range={:?}, font_index={}, font_size={:.1}",
+                    run_idx,
+                    text_range,
+                    font.index,
+                    run.font_size()
+                );
+                font_indices.push((text_range.clone(), font.index));
+            }
+        }
+
+        println!("\nResults:");
+        if font_indices.len() >= 2 {
+            let (range1, idx1) = &font_indices[0];
+            let (range2, idx2) = &font_indices[1];
+            println!("  Run 0 (bold): range={:?}, font_index={}", range1, idx1);
+            println!("  Run 1 (normal): range={:?}, font_index={}", range2, idx2);
+
+            if idx1 == idx2 {
+                println!("\n  BUG CONFIRMED: Both runs use the same font_index!");
+                println!("  Expected: Different font_index for bold vs normal weight");
+            } else {
+                println!("\n  WORKING: Different font_index for different weights");
+            }
+        } else {
+            println!("  Only {} run(s) created - styles may have been merged", font_indices.len());
+        }
+    }
+
+    /// Same test but with normal text first, then bold
+    #[test]
+    fn test_font_index_normal_then_bold() {
+        let mut fcx = FontContext::new();
+        let mut lcx = LayoutContext::<Brush>::new();
+
+        let font_family = "SF Pro";
+        let font_stack = FontStack::Source(Cow::Owned(font_family.to_string()));
+
+        let mut base_style = parley::TextStyle::default();
+        base_style.font_stack = font_stack;
+        base_style.font_size = 17.0;
+
+        let scale = 1.0;
+        let mut builder = lcx.tree_builder(&mut fcx, scale, true, &base_style);
+
+        // Push NORMAL text first
+        builder.push_style_modification_span(&[StyleProperty::FontWeight(FontWeight::NORMAL)]);
+        builder.push_text("Normal");
+        builder.pop_style_span();
+
+        // Push BOLD text
+        builder.push_style_modification_span(&[StyleProperty::FontWeight(FontWeight::BOLD)]);
+        builder.push_text(" bold");
+        builder.pop_style_span();
+
+        let (mut layout, _text) = builder.build();
+        layout.break_all_lines(Some(800.0));
+
+        println!("\n=== Font Index Test (Normal First) with '{}' ===", font_family);
+        println!("Text: 'Normal bold'");
+
+        let mut font_indices = Vec::new();
+
+        for (line_idx, line) in layout.lines().enumerate() {
+            println!("Line {}:", line_idx);
+            for (run_idx, run) in line.runs().enumerate() {
+                let font = run.font();
+                let text_range = run.text_range();
+                println!(
+                    "  Run {}: text_range={:?}, font_index={}, font_size={:.1}",
+                    run_idx,
+                    text_range,
+                    font.index,
+                    run.font_size()
+                );
+                font_indices.push((text_range.clone(), font.index));
+            }
+        }
+
+        println!("\nResults:");
+        if font_indices.len() >= 2 {
+            let (range1, idx1) = &font_indices[0];
+            let (range2, idx2) = &font_indices[1];
+            println!("  Run 0 (normal): range={:?}, font_index={}", range1, idx1);
+            println!("  Run 1 (bold): range={:?}, font_index={}", range2, idx2);
+
+            if idx1 == idx2 {
+                println!("\n  BUG CONFIRMED: Both runs use the same font_index!");
+            } else {
+                println!("\n  WORKING: Different font_index for different weights");
+            }
+        }
+    }
+
+    /// Test with EB Garamond (static font) for comparison
+    #[test]
+    fn test_font_index_eb_garamond() {
+        let mut fcx = FontContext::new();
+        let mut lcx = LayoutContext::<Brush>::new();
+
+        let font_family = "EB Garamond";
+        let font_stack = FontStack::Source(Cow::Owned(font_family.to_string()));
+
+        let mut base_style = parley::TextStyle::default();
+        base_style.font_stack = font_stack;
+        base_style.font_size = 17.0;
+
+        let scale = 1.0;
+        let mut builder = lcx.tree_builder(&mut fcx, scale, true, &base_style);
+
+        builder.push_style_modification_span(&[StyleProperty::FontWeight(FontWeight::BOLD)]);
+        builder.push_text("Bold");
+        builder.pop_style_span();
+
+        builder.push_style_modification_span(&[StyleProperty::FontWeight(FontWeight::NORMAL)]);
+        builder.push_text(" normal");
+        builder.pop_style_span();
+
+        let (mut layout, _text) = builder.build();
+        layout.break_all_lines(Some(800.0));
+
+        println!("\n=== Font Index Test with '{}' (static font) ===", font_family);
+        println!("Text: 'Bold normal'");
+
+        for (line_idx, line) in layout.lines().enumerate() {
+            println!("Line {}:", line_idx);
+            for (run_idx, run) in line.runs().enumerate() {
+                let font = run.font();
+                let text_range = run.text_range();
+                println!(
+                    "  Run {}: text_range={:?}, font_index={}, font_data_len={}, font_size={:.1}",
+                    run_idx,
+                    text_range,
+                    font.index,
+                    font.data.len(),
+                    run.font_size()
+                );
             }
         }
     }

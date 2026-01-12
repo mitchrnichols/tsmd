@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use log::{debug, trace};
-use parley::{FontStack, FontStyle, FontWeight, GenericFamily, LayoutContext, StyleProperty};
+use parley::{FontStack, FontStyle, FontWeight, GenericFamily, LayoutContext, StyleProperty, FontSettings, FontVariation};
 use peniko::Color;
 use ropey::Rope;
 use tree_sitter::{Language, Parser, Range, Tree, TreeCursor};
@@ -16,8 +16,10 @@ use crate::{
 };
 
 /// The state of a markdown document.
+///
+/// DocumentState holds the parse trees and metrics, but does NOT own the source text.
+/// The source must be borrowed when calling `new()` and `layout()`.
 pub struct DocumentState {
-    pub source: Rope,
     pub parser: Parser,
     pub blk_lang: Language,
     pub inl_lang: Language,
@@ -27,7 +29,9 @@ pub struct DocumentState {
 }
 
 impl DocumentState {
-    pub fn new(source: Rope, metrics: LayoutMetrics) -> Result<Self> {
+    /// Create a new DocumentState by parsing the source.
+    /// The source is borrowed for parsing but not stored.
+    pub fn new(source: &Rope, metrics: LayoutMetrics) -> Result<Self> {
         let mut parser = Parser::new();
         let blk_lang = LANGUAGE.into();
         let inl_lang = INLINE_LANGUAGE.into();
@@ -139,7 +143,6 @@ impl DocumentState {
         }
         drop(cursor);
         Ok(Self {
-            source,
             parser,
             blk_lang,
             inl_lang,
@@ -194,7 +197,7 @@ impl DocumentState {
     // - number: the number for numbered lists (None for bullet)
     // - marker_end_byte: byte position where the marker ends (for skipping in inline layout)
     fn extract_list_marker_from_error(
-        &self,
+        source: &Rope,
         cursor: &mut TreeCursor,
     ) -> Option<(bool, Option<u32>, usize)> {
         if !cursor.goto_first_child() {
@@ -215,7 +218,7 @@ impl DocumentState {
                     let range = cursor.node().range();
                     let marker_text =
                         if range.end_byte >= 2 && range.end_byte - 2 >= range.start_byte {
-                            self.source
+                            source
                                 .byte_slice(range.start_byte..range.end_byte - 2)
                                 .as_str()
                                 .unwrap_or("1")
@@ -238,14 +241,14 @@ impl DocumentState {
     }
 
     // Extract code content from a fenced_code_block node
-    fn extract_fenced_code_content(&self, cursor: &mut TreeCursor) -> String {
+    fn extract_fenced_code_content(source: &Rope, cursor: &mut TreeCursor) -> String {
         cursor.goto_first_child();
         let mut content = String::new();
         loop {
             let node = cursor.node();
             if node.kind() == "code_fence_content" {
                 let range = node.range();
-                let text = self.source.byte_slice(range.start_byte..range.end_byte);
+                let text = source.byte_slice(range.start_byte..range.end_byte);
                 content = text.as_str().unwrap_or("").to_string();
                 break;
             }
@@ -258,9 +261,9 @@ impl DocumentState {
     }
 
     // Extract code content from an indented_code_block node
-    fn extract_indented_code_content(&self, cursor: &mut TreeCursor) -> String {
+    fn extract_indented_code_content(source: &Rope, cursor: &mut TreeCursor) -> String {
         let range = cursor.node().range();
-        let text = self.source.byte_slice(range.start_byte..range.end_byte);
+        let text = source.byte_slice(range.start_byte..range.end_byte);
         // Remove the 4-space indentation from each line
         text.as_str()
             .unwrap_or("")
@@ -278,6 +281,7 @@ impl DocumentState {
 
     fn layout_inline_node(
         &self,
+        source: &Rope,
         block_range: &Range,
         style: &parley::TextStyle<Brush>,
         _base_style: &parley::TextStyle<Brush>,
@@ -299,8 +303,25 @@ impl DocumentState {
 
         // Parley layout stuff
         let mut builder = lcx.tree_builder(fcx, display_scale, true, style);
-        let bold_style = StyleProperty::FontWeight(FontWeight::BOLD);
+        // Push explicit normal weight so variable fonts properly reset after bold/italic
+        let normal_style = StyleProperty::FontWeight(FontWeight::NORMAL);
+        debug!("LAYOUT: pushing initial NORMAL weight style");
+        builder.push_style_modification_span(&[normal_style]);
+        let bold_weight_style = StyleProperty::FontWeight(FontWeight::BOLD);
+        // Explicit wght variation for variable fonts (700 = bold)
+        // "wght" tag as big-endian u32
+        const WGHT_TAG: u32 = u32::from_be_bytes(*b"wght");
+        static BOLD_VARIATIONS: &[FontVariation] = &[FontVariation { tag: WGHT_TAG, value: 700.0 }];
+        let bold_variations_style: StyleProperty<Brush> = StyleProperty::FontVariations(
+            FontSettings::List(std::borrow::Cow::Borrowed(BOLD_VARIATIONS))
+        );
         let italic_style = StyleProperty::FontStyle(FontStyle::Italic);
+        // Explicit slnt variation for variable fonts (-12 degrees = italic slant)
+        const SLNT_TAG: u32 = u32::from_be_bytes(*b"slnt");
+        static ITALIC_VARIATIONS: &[FontVariation] = &[FontVariation { tag: SLNT_TAG, value: -12.0 }];
+        let italic_variations_style: StyleProperty<Brush> = StyleProperty::FontVariations(
+            FontSettings::List(std::borrow::Cow::Borrowed(ITALIC_VARIATIONS))
+        );
         let monospace_style: StyleProperty<_> = GenericFamily::Monospace.into();
         let link_style: StyleProperty<_> =
             StyleProperty::Brush(Brush(Color::from_rgba8(0, 102, 204, 255)));
@@ -327,8 +348,8 @@ impl DocumentState {
             // Strip trailing newlines for fallback
             let mut layout_end = block_range.end_byte;
             while layout_end > block_range.start_byte {
-                let char_idx = self.source.byte_to_char(layout_end - 1);
-                if let Some(ch) = self.source.get_char(char_idx) {
+                let char_idx = source.byte_to_char(layout_end - 1);
+                if let Some(ch) = source.get_char(char_idx) {
                     if ch == '\n' || ch == '\r' {
                         layout_end -= 1;
                     } else {
@@ -339,7 +360,7 @@ impl DocumentState {
                 }
             }
 
-            let text = self.source.byte_slice(block_range.start_byte..layout_end);
+            let text = source.byte_slice(block_range.start_byte..layout_end);
             let text_str = text.as_str().unwrap_or("");
 
             // For headings, extract the marker (e.g., "# ", "## ", etc.)
@@ -468,8 +489,8 @@ impl DocumentState {
             // Only include spaces/tabs, not other characters
             let mut ws_end = leading_start;
             while ws_end < leading_end {
-                let char_idx = self.source.byte_to_char(ws_end);
-                if let Some(ch) = self.source.get_char(char_idx) {
+                let char_idx = source.byte_to_char(ws_end);
+                if let Some(ch) = source.get_char(char_idx) {
                     if ch == ' ' || ch == '\t' {
                         ws_end += ch.len_utf8();
                     } else {
@@ -486,7 +507,7 @@ impl DocumentState {
                     leading_start, ws_end, layout_pos, layout_pos + len
                 );
                 source_mapping.push(leading_start, ws_end, layout_pos, layout_pos + len);
-                let slice = self.source.byte_slice(leading_start..ws_end);
+                let slice = source.byte_slice(leading_start..ws_end);
                 for chunk in slice.chunks() {
                     builder.push_text(chunk);
                 }
@@ -512,7 +533,7 @@ impl DocumentState {
 
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
@@ -524,7 +545,7 @@ impl DocumentState {
                             builder.push_style_modification_span(&[syntax_style.clone()]);
                             push_text_span(
                                 &mut builder,
-                                &self.source,
+                                &source,
                                 node.range().start_byte,
                                 node.range().start_byte + delim_len,
                                 &mut source_mapping,
@@ -534,9 +555,11 @@ impl DocumentState {
                         }
 
                         if is_strong {
-                            builder.push_style_modification_span(&[bold_style.clone()]);
+                            debug!("LAYOUT: pushing BOLD style for strong_emphasis");
+                            builder.push_style_modification_span(&[bold_weight_style.clone(), bold_variations_style.clone()]);
                         } else {
-                            builder.push_style_modification_span(&[italic_style.clone()]);
+                            debug!("LAYOUT: pushing ITALIC style for emphasis");
+                            builder.push_style_modification_span(&[italic_style.clone(), italic_variations_style.clone()]);
                         };
 
                         span_start = node.range().start_byte + delim_len;
@@ -551,7 +574,7 @@ impl DocumentState {
 
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
@@ -563,7 +586,7 @@ impl DocumentState {
                             builder.push_style_modification_span(&[syntax_style.clone()]);
                             push_text_span(
                                 &mut builder,
-                                &self.source,
+                                &source,
                                 node.range().start_byte,
                                 node.range().start_byte + 1,
                                 &mut source_mapping,
@@ -588,7 +611,7 @@ impl DocumentState {
 
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
@@ -604,8 +627,7 @@ impl DocumentState {
                             loop {
                                 if child_cursor.node().kind() == "link_destination" {
                                     let dest_range = child_cursor.node().range();
-                                    link_url = self
-                                        .source
+                                    link_url = source
                                         .byte_slice(dest_range.start_byte..dest_range.end_byte)
                                         .as_str()
                                         .unwrap_or("")
@@ -641,7 +663,7 @@ impl DocumentState {
                         let span_stop = node.range().start_byte;
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
@@ -653,7 +675,7 @@ impl DocumentState {
                             builder.push_style_modification_span(&[syntax_style.clone()]);
                             push_text_span(
                                 &mut builder,
-                                &self.source,
+                                &source,
                                 node.range().start_byte,
                                 node.range().end_byte,
                                 &mut source_mapping,
@@ -676,7 +698,7 @@ impl DocumentState {
                         let span_stop = node.range().start_byte;
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
@@ -688,7 +710,7 @@ impl DocumentState {
                             builder.push_style_modification_span(&[syntax_style.clone()]);
                             push_text_span(
                                 &mut builder,
-                                &self.source,
+                                &source,
                                 node.range().start_byte,
                                 node.range().end_byte,
                                 &mut source_mapping,
@@ -708,7 +730,7 @@ impl DocumentState {
 
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
@@ -719,7 +741,7 @@ impl DocumentState {
                         let mut skip_end = node.range().end_byte;
                         while skip_end < inline_range.end_byte {
                             if let Some(ch) =
-                                self.source.get_char(self.source.byte_to_char(skip_end))
+                                source.get_char(source.byte_to_char(skip_end))
                             {
                                 if ch == ' ' || ch == '\t' {
                                     skip_end += 1;
@@ -736,7 +758,7 @@ impl DocumentState {
                             builder.push_style_modification_span(&[syntax_style.clone()]);
                             push_text_span(
                                 &mut builder,
-                                &self.source,
+                                &source,
                                 node.range().start_byte,
                                 skip_end,
                                 &mut source_mapping,
@@ -759,12 +781,13 @@ impl DocumentState {
                         let span_stop = node.range().end_byte - delim_len;
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
                             &mut layout_pos,
                         );
+                        debug!("LAYOUT: popping BOLD style for strong_emphasis");
                         builder.pop_style_span();
 
                         // Check if this span was active and show closing delimiter
@@ -773,7 +796,7 @@ impl DocumentState {
                                 builder.push_style_modification_span(&[syntax_style.clone()]);
                                 push_text_span(
                                     &mut builder,
-                                    &self.source,
+                                    &source,
                                     node.range().end_byte - delim_len,
                                     node.range().end_byte,
                                     &mut source_mapping,
@@ -789,12 +812,13 @@ impl DocumentState {
                         let span_stop = node.range().end_byte - delim_len;
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
                             &mut layout_pos,
                         );
+                        debug!("LAYOUT: popping ITALIC style for emphasis");
                         builder.pop_style_span();
 
                         // Check if this span was active and show closing delimiter
@@ -803,7 +827,7 @@ impl DocumentState {
                                 builder.push_style_modification_span(&[syntax_style.clone()]);
                                 push_text_span(
                                     &mut builder,
-                                    &self.source,
+                                    &source,
                                     node.range().end_byte - delim_len,
                                     node.range().end_byte,
                                     &mut source_mapping,
@@ -818,7 +842,7 @@ impl DocumentState {
                         let span_stop = node.range().end_byte - 1;
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
@@ -832,7 +856,7 @@ impl DocumentState {
                                 builder.push_style_modification_span(&[syntax_style.clone()]);
                                 push_text_span(
                                     &mut builder,
-                                    &self.source,
+                                    &source,
                                     node.range().end_byte - 1,
                                     node.range().end_byte,
                                     &mut source_mapping,
@@ -855,7 +879,7 @@ impl DocumentState {
                         let span_stop = node.range().end_byte;
                         push_text_span(
                             &mut builder,
-                            &self.source,
+                            &source,
                             span_start,
                             span_stop,
                             &mut source_mapping,
@@ -884,7 +908,7 @@ impl DocumentState {
             let src_end = inline_range.end_byte;
             let len = src_end - src_start;
             source_mapping.push(src_start, src_end, layout_pos, layout_pos + len);
-            let slice = self.source.byte_slice(src_start..src_end);
+            let slice = source.byte_slice(src_start..src_end);
             for chunk in slice.chunks() {
                 builder.push_text(chunk);
             }
@@ -896,8 +920,8 @@ impl DocumentState {
         // newlines, but we need to include it for correct cursor positioning.
         let mut trailing_ws_end = inline_range.end_byte;
         while trailing_ws_end < block_range.end_byte {
-            let char_idx = self.source.byte_to_char(trailing_ws_end);
-            if let Some(ch) = self.source.get_char(char_idx) {
+            let char_idx = source.byte_to_char(trailing_ws_end);
+            if let Some(ch) = source.get_char(char_idx) {
                 if ch == ' ' || ch == '\t' {
                     trailing_ws_end += ch.len_utf8();
                 } else {
@@ -919,7 +943,7 @@ impl DocumentState {
                 layout_pos + len
             );
             source_mapping.push(src_start, src_end, layout_pos, layout_pos + len);
-            let slice = self.source.byte_slice(src_start..src_end);
+            let slice = source.byte_slice(src_start..src_end);
             for chunk in slice.chunks() {
                 builder.push_text(chunk);
             }
@@ -1000,14 +1024,14 @@ impl DocumentState {
     /// Calculate the end of content excluding trailing newlines.
     /// Used for cursor-in-block checks where we want the cursor to be "in"
     /// while on the content line, but "out" once on a new line.
-    fn content_end_excluding_newlines(&self, start: usize, end: usize) -> usize {
+    fn content_end_excluding_newlines(source: &Rope, start: usize, end: usize) -> usize {
         if end <= start {
             return start;
         }
         let mut content_end = end;
         while content_end > start {
-            let char_idx = self.source.byte_to_char(content_end - 1);
-            if let Some(ch) = self.source.get_char(char_idx) {
+            let char_idx = source.byte_to_char(content_end - 1);
+            if let Some(ch) = source.get_char(char_idx) {
                 if ch == '\n' {
                     content_end -= 1;
                 } else {
@@ -1021,11 +1045,11 @@ impl DocumentState {
     }
 
     /// Helper to count newlines in a byte range
-    fn count_newlines_in_range(&self, start: usize, end: usize) -> usize {
+    fn count_newlines_in_range(source: &Rope, start: usize, end: usize) -> usize {
         if end <= start {
             return 0;
         }
-        self.source
+        source
             .byte_slice(start..end)
             .chars()
             .filter(|&c| c == '\n')
@@ -1034,20 +1058,19 @@ impl DocumentState {
 
     /// Find where actual content ends, excluding trailing newlines.
     /// This is used to determine where BlankLine blocks should start.
-    fn find_content_end(&self, start: usize, end: usize) -> usize {
+    fn find_content_end(source: &Rope, start: usize, end: usize) -> usize {
         if end <= start {
             return start;
         }
         // Scan backwards from end to find the last non-newline character
-        let slice = self.source.byte_slice(start..end);
+        let slice = source.byte_slice(start..end);
         let text: String = slice.chars().collect();
         let trimmed_len = text.trim_end_matches('\n').len();
         // Include the first newline after content (the line terminator)
         let content_end = start + trimmed_len;
-        if content_end < end && self.source.len_bytes() > content_end {
+        if content_end < end && source.len_bytes() > content_end {
             // Include the line-ending newline if present
-            if let Some('\n') = self
-                .source
+            if let Some('\n') = source
                 .byte_slice(content_end..content_end + 1)
                 .chars()
                 .next()
@@ -1058,8 +1081,11 @@ impl DocumentState {
         content_end
     }
 
+    /// Compute layout for the document.
+    /// The source must be the same rope that was used to create this DocumentState.
     pub fn layout(
         &mut self,
+        source: &Rope,
         fcx: &mut parley::FontContext,
         lcx: &mut LayoutContext<Brush>,
         width: f32,
@@ -1102,6 +1128,7 @@ impl DocumentState {
                         let base_style = style_stack.current().clone();
                         let style = style_stack.push_heading(level);
                         let content = self.layout_inline_node(
+                            source,
                             &node.range(),
                             style,
                             &base_style,
@@ -1130,7 +1157,7 @@ impl DocumentState {
                         } else {
                             // Check for gap before this block
                             let gap_lines =
-                                self.count_newlines_in_range(last_root_block_end, block_start);
+                                Self::count_newlines_in_range(source,last_root_block_end, block_start);
                             if gap_lines > 0 {
                                 debug!(
                                     "LAYOUT: Inserting BlankLine for gap {}..{} ({} lines)",
@@ -1167,6 +1194,7 @@ impl DocumentState {
                             let base_style = style_stack.current().clone();
                             let style = style_stack.push_heading(level);
                             let content = self.layout_inline_node(
+                                source,
                                 &node.range(),
                                 style,
                                 &base_style,
@@ -1191,7 +1219,7 @@ impl DocumentState {
                             } else {
                                 // Check for gap before this block
                                 let gap_lines =
-                                    self.count_newlines_in_range(last_root_block_end, block_start);
+                                    Self::count_newlines_in_range(source,last_root_block_end, block_start);
                                 if gap_lines > 0 {
                                     let mut blank = LayoutBlock {
                                         kind: BlockKind::BlankLine {
@@ -1212,7 +1240,7 @@ impl DocumentState {
                             // Don't descend into children, we've handled this node
                             entering = false;
                         } else if let Some((is_bullet, number, marker_char_end)) =
-                            self.extract_list_marker_from_error(&mut cursor)
+                            Self::extract_list_marker_from_error(source,&mut cursor)
                         {
                             // Handle incomplete list items (e.g., "- " without content)
                             debug!(
@@ -1228,7 +1256,7 @@ impl DocumentState {
                             // Check if there's a space after the marker character
                             // (ERROR nodes may or may not include the trailing space in the marker range)
                             let has_trailing_space =
-                                marker_char_end < block_end && self.source.byte(marker_char_end) == b' ';
+                                marker_char_end < block_end && source.byte(marker_char_end) == b' ';
                             let marker_end = if has_trailing_space {
                                 marker_char_end + 1
                             } else {
@@ -1242,8 +1270,7 @@ impl DocumentState {
                                 .unwrap_or(false);
 
                             // Build source layout from actual source text (for cursor positioning)
-                            let source_text = self
-                                .source
+                            let source_text = source
                                 .byte_slice(block_start..marker_end)
                                 .as_str()
                                 .unwrap_or("- ");
@@ -1263,13 +1290,13 @@ impl DocumentState {
                                 // Calculate content end excluding trailing newlines so cursor
                                 // is "in" while typing on the line, but "out" on a new line
                                 let content_end =
-                                    self.content_end_excluding_newlines(block_start, block_end);
+                                    Self::content_end_excluding_newlines(source,block_start, block_end);
                                 let cursor_in_item = cursor_pos
                                     .map(|pos| pos >= block_start && pos <= content_end)
                                     .unwrap_or(false);
                                 if is_bullet {
                                     Some(self.build_marker_layout(
-                                        "●",
+                                        "•",
                                         style,
                                         fcx,
                                         lcx,
@@ -1302,6 +1329,7 @@ impl DocumentState {
 
                             // Create the list item block with paragraph content (excluding marker text)
                             let content = self.layout_inline_node(
+                                source,
                                 &content_range,
                                 style,
                                 style,
@@ -1340,7 +1368,7 @@ impl DocumentState {
                             } else {
                                 // Add as root
                                 let gap_lines =
-                                    self.count_newlines_in_range(last_root_block_end, block_start);
+                                    Self::count_newlines_in_range(source,last_root_block_end, block_start);
                                 if gap_lines > 0 {
                                     let mut blank = LayoutBlock {
                                         kind: BlockKind::BlankLine {
@@ -1364,6 +1392,7 @@ impl DocumentState {
                     "paragraph" => {
                         let style = style_stack.current();
                         let content = self.layout_inline_node(
+                            source,
                             &node.range(),
                             style,
                             style,
@@ -1387,7 +1416,7 @@ impl DocumentState {
                         } else {
                             // Check for gap before this block
                             let gap_lines =
-                                self.count_newlines_in_range(last_root_block_end, block_start);
+                                Self::count_newlines_in_range(source,last_root_block_end, block_start);
                             if gap_lines > 0 {
                                 let mut blank = LayoutBlock {
                                     kind: BlockKind::BlankLine {
@@ -1408,7 +1437,7 @@ impl DocumentState {
                     }
 
                     "fenced_code_block" => {
-                        let code_content = self.extract_fenced_code_content(&mut cursor);
+                        let code_content = Self::extract_fenced_code_content(source,&mut cursor);
                         let mut builder =
                             lcx.ranged_builder(fcx, code_content.as_str(), display_scale, true);
                         builder
@@ -1432,7 +1461,7 @@ impl DocumentState {
                         } else {
                             // Check for gap before this block
                             let gap_lines =
-                                self.count_newlines_in_range(last_root_block_end, block_start);
+                                Self::count_newlines_in_range(source,last_root_block_end, block_start);
                             if gap_lines > 0 {
                                 let mut blank = LayoutBlock {
                                     kind: BlockKind::BlankLine {
@@ -1452,7 +1481,7 @@ impl DocumentState {
                         }
                     }
                     "indented_code_block" => {
-                        let code_content = self.extract_indented_code_content(&mut cursor);
+                        let code_content = Self::extract_indented_code_content(source,&mut cursor);
                         let mut builder =
                             lcx.ranged_builder(fcx, code_content.as_str(), display_scale, true);
                         builder
@@ -1475,7 +1504,7 @@ impl DocumentState {
                         } else {
                             // Check for gap before this block
                             let gap_lines =
-                                self.count_newlines_in_range(last_root_block_end, block_start);
+                                Self::count_newlines_in_range(source,last_root_block_end, block_start);
                             if gap_lines > 0 {
                                 let mut blank = LayoutBlock {
                                     kind: BlockKind::BlankLine {
@@ -1529,8 +1558,7 @@ impl DocumentState {
                             let marker_end = node.range().end_byte.min(block.range.1);
 
                             // Build source layout from actual source text (for cursor positioning)
-                            let source_text = self
-                                .source
+                            let source_text = source
                                 .byte_slice(marker_start..marker_end)
                                 .as_str()
                                 .unwrap_or("- ");
@@ -1562,13 +1590,13 @@ impl DocumentState {
                                 } else {
                                     // Calculate content end excluding trailing newlines so cursor
                                     // is "in" while typing on the line, but "out" on a new line
-                                    let content_end = self
-                                        .content_end_excluding_newlines(block.range.0, block.range.1);
+                                    let content_end = Self::content_end_excluding_newlines(
+                                        source, block.range.0, block.range.1);
                                     let cursor_in_item = cursor_pos
                                         .map(|pos| pos >= block.range.0 && pos <= content_end)
                                         .unwrap_or(false);
                                     Some(self.build_marker_layout(
-                                        "●",
+                                        "•",
                                         style,
                                         fcx,
                                         lcx,
@@ -1596,8 +1624,7 @@ impl DocumentState {
                             let marker_end = range.end_byte.min(block.range.1);
 
                             // Build source layout from actual source text (for cursor positioning)
-                            let source_text = self
-                                .source
+                            let source_text = source
                                 .byte_slice(marker_start..marker_end)
                                 .as_str()
                                 .unwrap_or("1. ");
@@ -1614,7 +1641,7 @@ impl DocumentState {
                                 let number_text = if range.end_byte >= 2
                                     && range.end_byte - 2 >= range.start_byte
                                 {
-                                    self.source
+                                    source
                                         .byte_slice(range.start_byte..range.end_byte - 2)
                                         .as_str()
                                         .unwrap_or("1")
@@ -1643,8 +1670,8 @@ impl DocumentState {
                                 } else {
                                     // Calculate content end excluding trailing newlines so cursor
                                     // is "in" while typing on the line, but "out" on a new line
-                                    let content_end = self
-                                        .content_end_excluding_newlines(block.range.0, block.range.1);
+                                    let content_end = Self::content_end_excluding_newlines(
+                                        source, block.range.0, block.range.1);
                                     let cursor_in_item = cursor_pos
                                         .map(|pos| pos >= block.range.0 && pos <= content_end)
                                         .unwrap_or(false);
@@ -1730,6 +1757,7 @@ impl DocumentState {
                     "pipe_table_cell" => {
                         let style = style_stack.current();
                         let content = self.layout_inline_node(
+                            source,
                             &node.range(),
                             style,
                             style,
@@ -1772,7 +1800,7 @@ impl DocumentState {
                         } else {
                             // Check for gap before this block
                             let gap_lines =
-                                self.count_newlines_in_range(last_root_block_end, block_start);
+                                Self::count_newlines_in_range(source,last_root_block_end, block_start);
                             if gap_lines > 0 {
                                 let mut blank = LayoutBlock {
                                     kind: BlockKind::BlankLine {
@@ -1792,7 +1820,7 @@ impl DocumentState {
                             // Calculate actual content end (excluding trailing newlines)
                             // Tree-sitter may include trailing blank lines in the block range,
                             // but we want to emit BlankLine blocks for those separately.
-                            let content_end = self.find_content_end(block_start, block_end);
+                            let content_end = Self::find_content_end(source,block_start, block_end);
                             last_root_block_end = content_end;
                         }
                     }
@@ -1815,10 +1843,10 @@ impl DocumentState {
         // Fallback: if tree-sitter didn't create any blocks but there's content,
         // render it as a plain paragraph. This handles incomplete markdown that
         // tree-sitter doesn't recognize (e.g., "# Heading" without trailing newline).
-        if roots.is_empty() && self.source.len_bytes() > 0 {
+        if roots.is_empty() && source.len_bytes() > 0 {
             // Check if the document is just newlines/whitespace
-            let line_count = self.count_newlines_in_range(0, self.source.len_bytes());
-            let has_non_whitespace = self.source.chars().any(|c| !c.is_whitespace());
+            let line_count = Self::count_newlines_in_range(source,0, source.len_bytes());
+            let has_non_whitespace = source.chars().any(|c| !c.is_whitespace());
 
             if has_non_whitespace {
                 // Document has actual content, create a fallback paragraph
@@ -1826,25 +1854,25 @@ impl DocumentState {
                 let style = style_stack.current();
                 let range = tree_sitter::Range {
                     start_byte: 0,
-                    end_byte: self.source.len_bytes(),
+                    end_byte: source.len_bytes(),
                     start_point: tree_sitter::Point { row: 0, column: 0 },
                     end_point: tree_sitter::Point {
                         row: 0,
-                        column: self.source.len_bytes(),
+                        column: source.len_bytes(),
                     },
                 };
                 let content =
-                    self.layout_inline_node(&range, style, style, fcx, lcx, display_scale, cursor_pos);
+                    self.layout_inline_node(source, &range, style, style, fcx, lcx, display_scale, cursor_pos);
                 let mut block = LayoutBlock {
                     kind: BlockKind::Paragraph { content },
-                    range: (0, self.source.len_bytes()),
+                    range: (0, source.len_bytes()),
                     children: Vec::new(),
                     container_frame: None,
                     content_frame: None,
                 };
                 height += block.compute_layout(0.0, height, width, &metrics);
                 roots.push(block);
-                last_root_block_end = self.source.len_bytes();
+                last_root_block_end = source.len_bytes();
             } else if line_count > 0 {
                 // Document is just newlines, create a BlankLine block
                 debug!(
@@ -1853,21 +1881,21 @@ impl DocumentState {
                 );
                 let mut blank = LayoutBlock {
                     kind: BlockKind::BlankLine { line_count },
-                    range: (0, self.source.len_bytes()),
+                    range: (0, source.len_bytes()),
                     children: vec![],
                     container_frame: None,
                     content_frame: None,
                 };
                 height += blank.compute_layout(0.0, height, width, &metrics);
                 roots.push(blank);
-                last_root_block_end = self.source.len_bytes();
+                last_root_block_end = source.len_bytes();
             }
         }
 
         // Handle trailing newlines at end of document
-        let doc_end = self.source.len_bytes();
+        let doc_end = source.len_bytes();
         if last_root_block_end < doc_end {
-            let gap_lines = self.count_newlines_in_range(last_root_block_end, doc_end);
+            let gap_lines = Self::count_newlines_in_range(source,last_root_block_end, doc_end);
             if gap_lines > 0 {
                 debug!(
                     "LAYOUT: Inserting trailing BlankLine for gap {}..{} ({} lines)",
@@ -1888,8 +1916,7 @@ impl DocumentState {
         }
 
         // Build debug source with escaped newlines
-        let debug_source: String = self
-            .source
+        let debug_source: String = source
             .chars()
             .map(|c| match c {
                 '\n' => '␊',

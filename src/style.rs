@@ -20,6 +20,7 @@ impl<'a> StyleStack<'a> {
         let mut base = TextStyle::default();
         base.font_stack = font_stack;
         base.font_size = font_size;
+        base.font_weight = FontWeight::NORMAL;
         base.line_height = LineHeight::FontSizeRelative(line_height / font_size);
         Self { stack: vec![base] }
     }
