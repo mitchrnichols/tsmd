@@ -16,12 +16,20 @@ impl<'a> StyleStack<'a> {
         }
     }
 
-    pub fn with_base_style(font_stack: FontStack<'a>, font_size: f32, line_height: f32) -> Self {
+    pub fn with_base_style(
+        font_stack: FontStack<'a>,
+        font_size: f32,
+        line_height: f32,
+        text_color: Option<peniko::Color>,
+    ) -> Self {
         let mut base = TextStyle::default();
         base.font_stack = font_stack;
         base.font_size = font_size;
         base.font_weight = FontWeight::NORMAL;
         base.line_height = LineHeight::FontSizeRelative(line_height / font_size);
+        if let Some(color) = text_color {
+            base.brush = Brush(color);
+        }
         Self { stack: vec![base] }
     }
 

@@ -21,6 +21,7 @@ pub use style::StyleStack;
 // Re-export parley types that users need
 pub use parley::fontique;
 pub use parley::{FontContext, FontStack, LayoutContext};
+pub use peniko;
 pub use ropey::Rope;
 
 // ============================================================================

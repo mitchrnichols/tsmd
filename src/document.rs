@@ -303,10 +303,11 @@ impl DocumentState {
 
         // Parley layout stuff
         let mut builder = lcx.tree_builder(fcx, display_scale, true, style);
-        // Push explicit normal weight so variable fonts properly reset after bold/italic
-        let normal_style = StyleProperty::FontWeight(FontWeight::NORMAL);
-        debug!("LAYOUT: pushing initial NORMAL weight style");
-        builder.push_style_modification_span(&[normal_style]);
+        // Push the base weight from the style (headings use BOLD, body uses NORMAL)
+        // This ensures variable fonts properly apply the correct weight
+        let base_weight_style = StyleProperty::FontWeight(style.font_weight);
+        debug!("LAYOUT: pushing initial {:?} weight style", style.font_weight);
+        builder.push_style_modification_span(&[base_weight_style]);
         let bold_weight_style = StyleProperty::FontWeight(FontWeight::BOLD);
         // Explicit wght variation for variable fonts (700 = bold)
         // "wght" tag as big-endian u32
@@ -1091,6 +1092,7 @@ impl DocumentState {
         width: f32,
         font_stack: FontStack<'_>,
         cursor_pos: Option<usize>,
+        text_color: Option<peniko::Color>,
     ) -> LayoutState {
         let display_scale = self.metrics.display_scale;
         let metrics = &self.metrics;
@@ -1100,6 +1102,7 @@ impl DocumentState {
             font_stack,
             metrics.base_font_size,
             metrics.base_line_height,
+            text_color,
         );
         let mut block_stack: Vec<LayoutBlock> = vec![];
         let mut roots: Vec<LayoutBlock> = vec![];

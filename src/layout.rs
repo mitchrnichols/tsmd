@@ -3,12 +3,26 @@
 use log::debug;
 use parley::editing::{Cursor as ParleyCursor, Selection as ParleySelection};
 use parley::layout::Affinity;
+use parley::Layout;
 use peniko::Color;
 
 use crate::painter::{first_baseline, Painter};
 use crate::{
-    Alignment, BlockKind, CursorPosition, HitTestResult, LayoutBlock, LayoutMetrics, Rect,
+    Alignment, BlockKind, Brush, CursorPosition, HitTestResult, LayoutBlock, LayoutMetrics, Rect,
 };
+
+/// Compute the y-offset and height for each line in a layout.
+/// Returns a Vec of (y_offset, line_height) tuples indexed by line number.
+fn compute_line_bounds(layout: &Layout<Brush>) -> Vec<(f32, f32)> {
+    let mut bounds = Vec::new();
+    let mut y = 0.0_f32;
+    for line in layout.lines() {
+        let m = line.metrics();
+        bounds.push((y, m.line_height));
+        y += m.line_height;
+    }
+    bounds
+}
 
 impl LayoutBlock {
     pub(crate) fn first_text_baseline_abs(&self, metrics: &LayoutMetrics) -> Option<f32> {
@@ -1061,12 +1075,22 @@ impl LayoutBlock {
                     ParleyCursor::from_byte_index(&content.layout, sel_end, Affinity::Downstream);
                 let selection = ParleySelection::new(anchor, focus);
 
-                for (geom, _line_idx) in selection.geometry(&content.layout) {
+                // Precompute line bounds so selection boxes span the full line height
+                // (Parley's geometry uses min_coord/max_coord which excludes leading)
+                let line_bounds = compute_line_bounds(&content.layout);
+
+                for (geom, line_idx) in selection.geometry(&content.layout) {
+                    // Use line bounds for y and height to avoid gaps between lines
+                    let (line_y, line_height) = line_bounds
+                        .get(line_idx)
+                        .copied()
+                        .unwrap_or((geom.y0 as f32, (geom.y1 - geom.y0) as f32));
+
                     rects.push(Rect {
                         x: content_frame.x + geom.x0 as f32,
-                        y: content_frame.y + geom.y0 as f32,
+                        y: content_frame.y + line_y,
                         width: (geom.x1 - geom.x0) as f32,
-                        height: (geom.y1 - geom.y0) as f32,
+                        height: line_height,
                     });
                 }
             }
@@ -1080,12 +1104,20 @@ impl LayoutBlock {
                 let focus = ParleyCursor::from_byte_index(layout, sel_end, Affinity::Downstream);
                 let selection = ParleySelection::new(anchor, focus);
 
-                for (geom, _line_idx) in selection.geometry(layout) {
+                // Precompute line bounds so selection boxes span the full line height
+                let line_bounds = compute_line_bounds(layout);
+
+                for (geom, line_idx) in selection.geometry(layout) {
+                    let (line_y, line_height) = line_bounds
+                        .get(line_idx)
+                        .copied()
+                        .unwrap_or((geom.y0 as f32, (geom.y1 - geom.y0) as f32));
+
                     rects.push(Rect {
                         x: content_frame.x + pad + geom.x0 as f32,
-                        y: content_frame.y + pad + geom.y0 as f32,
+                        y: content_frame.y + pad + line_y,
                         width: (geom.x1 - geom.x0) as f32,
-                        height: (geom.y1 - geom.y0) as f32,
+                        height: line_height,
                     });
                 }
             }
@@ -1118,12 +1150,20 @@ impl LayoutBlock {
                     ParleyCursor::from_byte_index(&content.layout, sel_end, Affinity::Downstream);
                 let selection = ParleySelection::new(anchor, focus);
 
-                for (geom, _line_idx) in selection.geometry(&content.layout) {
+                // Precompute line bounds so selection boxes span the full line height
+                let line_bounds = compute_line_bounds(&content.layout);
+
+                for (geom, line_idx) in selection.geometry(&content.layout) {
+                    let (line_y, line_height) = line_bounds
+                        .get(line_idx)
+                        .copied()
+                        .unwrap_or((geom.y0 as f32, (geom.y1 - geom.y0) as f32));
+
                     rects.push(Rect {
                         x: content_frame.x + pad + geom.x0 as f32,
-                        y: content_frame.y + pad + geom.y0 as f32,
+                        y: content_frame.y + pad + line_y,
                         width: (geom.x1 - geom.x0) as f32,
-                        height: (geom.y1 - geom.y0) as f32,
+                        height: line_height,
                     });
                 }
             }
