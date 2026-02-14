@@ -116,13 +116,13 @@ impl DocumentState {
             let range = node.range();
 
             parser.set_included_ranges(&[range])?;
+            let inline_snippet = source
+                .get_byte_slice(range.start_byte..range.end_byte)
+                .map(|slice| slice.to_string())
+                .unwrap_or_else(|| "<invalid-inline-range>".to_string());
             trace!(
                 "Found inline node: {}",
-                source
-                    .get_byte_slice(range.start_byte..range.end_byte)
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
+                inline_snippet
             );
             let inl_tree = parser
                 .parse_with_options(
